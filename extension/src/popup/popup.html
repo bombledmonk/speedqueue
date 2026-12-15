@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>SpeedQueue</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Header -->
+    <header class="topbar">
+      <div class="brand">
+        <img src="../../icons/icon-48.png" alt="SpeedQueue" class="brand-icon" />
+        <div class="brand-text">
+          <span class="brand-name">SpeedQueue</span>
+          <select id="playlist-select" class="playlist-picker" aria-label="Active playlist"></select>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-add-url-toggle" class="icon-chip" title="Paste a media URL">+ URL</button>
+        <button id="btn-open-full" class="icon-chip" title="Open Full-Screen Player">⛶</button>
+      </div>
+    </header>
+
+    <!-- Android MV3 Host Permissions Helper Banner (shown only if missing) -->
+    <div id="perm-banner" class="perm-banner hidden">
+      <div class="perm-text">
+        <strong>Enable Site Access</strong>
+        <span>Needed for background play &amp; auto-next on media pages.</span>
+      </div>
+      <button id="btn-grant-perms" class="btn-primary btn-sm">Allow</button>
+    </div>
+
+    <!-- Paste URL Drawer -->
+    <form id="url-form" class="url-form hidden">
+      <input
+        id="url-input"
+        type="url"
+        placeholder="Paste YouTube, podcast, MP3, or video URL…"
+        autocomplete="off"
+        required
+      />
+      <div class="url-form-actions">
+        <button type="button" id="btn-url-next" class="btn-primary btn-sm">Play Next</button>
+        <button type="submit" class="btn-secondary btn-sm">+ Queue</button>
+      </div>
+    </form>
+
+    <!-- Main Scrollable Content -->
+    <main class="content">
+      <!-- TAB: QUEUE -->
+      <section id="tab-queue" class="tab-panel active">
+        <!-- Active Page Quick-Add Card -->
+        <div id="current-page-card" class="card quick-add hidden">
+          <div class="quick-add-meta">
+            <img id="page-thumb" class="thumb" alt="" />
+            <div class="meta-col">
+              <div class="eyebrow">CURRENT TAB</div>
+              <div id="page-title" class="item-title"></div>
+              <div id="page-domain" class="item-sub"></div>
+            </div>
+          </div>
+          <div class="quick-add-buttons">
+            <button id="btn-page-play-next" class="btn-primary">⏭ Play Next</button>
+            <button id="btn-page-add-queue" class="btn-secondary">+ Add to Queue</button>
+            <button id="btn-page-play-now" class="btn-ghost" title="Play Now">▶</button>
+          </div>
+        </div>
+
+        <!-- Now Playing Mini-Player -->
+        <div id="now-playing-card" class="card now-playing">
+          <div id="np-empty" class="np-empty">
+            Nothing playing yet. Tap <strong>Play Next</strong> or <strong>+ Add to Queue</strong> on any video, audio, or podcast page.
+          </div>
+          <div id="np-active" class="hidden">
+            <div class="np-row">
+              <img id="np-thumb" class="thumb thumb-lg" alt="" />
+              <div class="meta-col">
+                <div class="eyebrow accent">NOW PLAYING</div>
+                <div id="np-title" class="item-title"></div>
+                <div id="np-author" class="item-sub"></div>
+              </div>
+              <button id="btn-focus-tab" class="icon-btn" title="Jump to Player Tab">↗</button>
+            </div>
+
+            <div class="progress-wrap">
+              <input id="np-seek" type="range" min="0" max="100" value="0" step="1" aria-label="Seek" />
+              <div class="time-row">
+                <span id="np-time-cur">0:00</span>
+                <span id="np-time-dur">0:00</span>
+              </div>
+            </div>
+
+            <div class="transport">
+              <button id="btn-shuffle" class="ctrl-btn" title="Shuffle">🔀</button>
+              <button id="btn-prev" class="ctrl-btn" title="Previous">⏮</button>
+              <button id="btn-play-pause" class="play-btn" title="Play / Pause">▶</button>
+              <button id="btn-next" class="ctrl-btn" title="Next">⏭</button>
+              <button id="btn-repeat" class="ctrl-btn" title="Repeat Mode">🔁</button>
+            </div>
+
+            <div class="sub-controls">
+              <button id="btn-rate" class="pill-chip" title="Playback Speed">1.0×</button>
+              <select id="sleep-select" class="pill-chip select-chip" aria-label="Sleep timer">
+                <option value="off">🌙 Sleep: Off</option>
+                <option value="end_of_track">🌙 End of track</option>
+                <option value="15">🌙 15 min</option>
+                <option value="30">🌙 30 min</option>
+                <option value="45">🌙 45 min</option>
+                <option value="60">🌙 60 min</option>
+              </select>
+              <span id="sleep-countdown" class="sleep-badge hidden"></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Queue Header & List -->
+        <div class="section-header">
+          <h2 id="queue-heading">Up Next (0)</h2>
+          <div class="section-actions">
+            <button id="btn-clear-played" class="text-btn">Clear Played</button>
+            <button id="btn-clear-queue" class="text-btn danger">Clear All</button>
+          </div>
+        </div>
+        <ul id="queue-list" class="queue-list"></ul>
+        <div id="queue-empty" class="empty-state hidden">
+          Your queue is empty. Browse YouTube, podcasts, SoundCloud, Vimeo, or any media site and tap <strong>Play Next</strong>!
+        </div>
+      </section>
+
+      <!-- TAB: PLAYLISTS -->
+      <section id="tab-playlists" class="tab-panel">
+        <form id="create-playlist-form" class="inline-form">
+          <input id="new-playlist-name" type="text" maxlength="48" placeholder="New playlist name (e.g. Podcasts)…" required />
+          <button type="submit" class="btn-primary btn-sm">Create</button>
+        </form>
+        <ul id="playlists-list" class="simple-list"></ul>
+      </section>
+
+      <!-- TAB: HISTORY -->
+      <section id="tab-history" class="tab-panel">
+        <div class="section-header">
+          <h2>Recently Played</h2>
+          <button id="btn-clear-history" class="text-btn danger">Clear History</button>
+        </div>
+        <ul id="history-list" class="queue-list"></ul>
+        <div id="history-empty" class="empty-state hidden">No playback history yet.</div>
+      </section>
+
+      <!-- TAB: SETTINGS -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="card settings-card">
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Background Play Fix</div>
+              <div class="toggle-sub">Keep audio/video playing when screen locks or switching apps</div>
+            </div>
+            <input type="checkbox" id="set-bg-fix" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Auto-Play Next Track</div>
+              <div class="toggle-sub">Automatically advance to the next item in your queue</div>
+            </div>
+            <input type="checkbox" id="set-auto-advance" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">YouTube Auto-Next Guard</div>
+              <div class="toggle-sub">Advance to your queue before site recommendations take over</div>
+            </div>
+            <input type="checkbox" id="set-hijack-guard" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Thumbnail Quick-Add (+) Buttons</div>
+              <div class="toggle-sub">Show a tiny + button on video thumbnails (tap: Queue, hold: Play Next)</div>
+            </div>
+            <input type="checkbox" id="set-thumb-btns" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Up Next 5s Countdown</div>
+              <div class="toggle-sub">Show a YouTube-style Up Next banner before auto-playing next queued video</div>
+            </div>
+            <input type="checkbox" id="set-upnext-countdown" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Floating Speed &amp; Queue Pill</div>
+              <div class="toggle-sub">Show one-tap 2× / + speed &amp; +Q pill on pages with video or audio</div>
+            </div>
+            <input type="checkbox" id="set-floating-pill" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Auto-Remove Played Items</div>
+              <div class="toggle-sub">Remove items automatically once finished</div>
+            </div>
+            <input type="checkbox" id="set-auto-remove" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Remember Resume Position</div>
+              <div class="toggle-sub">Save timestamps on long videos &amp; podcasts (&gt; 2 min)</div>
+            </div>
+            <input type="checkbox" id="set-resume-pos" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Built-in Direct Media Player</div>
+              <div class="toggle-sub">Play direct MP3/MP4/WebM links in SpeedQueue's clean player</div>
+            </div>
+            <input type="checkbox" id="set-native-direct" />
+          </label>
+        </div>
+
+        <div class="card backup-card">
+          <div class="toggle-title">Backup &amp; Restore</div>
+          <div class="toggle-sub">Export your playlists &amp; queue to JSON or import from another device.</div>
+          <div class="backup-actions">
+            <button id="btn-export-json" class="btn-secondary btn-sm">Export JSON</button>
+            <label class="btn-secondary btn-sm file-label">
+              Import JSON
+              <input id="input-import-json" type="file" accept="application/json" hidden />
+            </label>
+          </div>
+        </div>
+
+        <div class="card about-card">
+          <div class="toggle-title">About SpeedQueue</div>
+          <div class="toggle-sub">
+            Open-source, vibe-coded with AI assistance — built for practical everyday queueing and fast playback. Zero tracking or data collection.
+          </div>
+          <a class="about-link" href="https://github.com/bombledmonk/speedqueue" target="_blank" rel="noopener noreferrer">
+            github.com/bombledmonk/speedqueue ↗
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Tab Navigation -->
+    <nav class="bottom-nav" aria-label="Navigation">
+      <button class="nav-btn active" data-tab="queue">
+        <span>🎵</span><span>Queue</span>
+      </button>
+      <button class="nav-btn" data-tab="playlists">
+        <span>📚</span><span>Playlists</span>
+      </button>
+      <button class="nav-btn" data-tab="history">
+        <span>🕘</span><span>History</span>
+      </button>
+      <button class="nav-btn" data-tab="settings">
+        <span>⚙️</span><span>Settings</span>
+      </button>
+    </nav>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,644 @@
+/**
+ * End-to-End Mobile Browser Verification Suite for SpeedQueue (Playwright + Real DOM/CSS/Shadow DOM).
+ *
+ * Tests real extension scripts (page-world.js, media-bridge.js, popup.html/js, player.html/js)
+ * inside a headless Chromium mobile viewport (390x844) against a realistic m.youtube.com harness:
+ *  1. Sticky player z-index / stacking test: scrolling thumbnail `+` buttons stay BEHIND playing video
+ *  2. Thumbnail `+` button sizing (48x48), 1-tap add, inline Play Next toast, and DOM recycling safety
+ *  3. One-tap 2x toggle + faster stepper (2.25x..4x) + anti-clamping resistance
+ *  4. YouTube ad (.ad-showing) guard: ads never trigger Up Next countdown or premature skipping
+ *  5. YouTube-style "Up Next in 5s" countdown, Cancel, auto-advance without pausing, double-skip lock
+ *  6. Screen-off (Document.hidden = true) Background Play Fix + background loadVideoById SPA transition
+ *  7. Mobile Popup & Player UI full interactive smoke test (zero console/page errors)
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { chromium } from 'playwright-core';
+
+import {
+  addToQueue,
+  advanceNext,
+  createInitialState,
+  createPlaylist,
+  getActivePlaylist,
+  getCurrentItem,
+  getRemainingCount,
+  moveItem,
+  peekNextItem,
+  playNext,
+  removeItem,
+  selectItem,
+  switchPlaylist,
+  updateSettings,
+} from '../extension/src/shared/queue-store.js';
+
+const ROOT = path.resolve('.');
+const EXT_DIR = path.join(ROOT, 'extension');
+const PAGE_WORLD_SRC = fs.readFileSync(path.join(EXT_DIR, 'src/content/page-world.js'), 'utf8');
+const MEDIA_BRIDGE_SRC = fs.readFileSync(path.join(EXT_DIR, 'src/content/media-bridge.js'), 'utf8');
+
+function findBrowserExecutable() {
+  const candidates = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
+  '.json': 'application/json',
+};
+
+function startExtensionStaticServer() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      const safePath = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, '');
+      const fullPath = path.join(EXT_DIR, safePath);
+      if (!fullPath.startsWith(EXT_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      const ext = path.extname(fullPath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+      fs.createReadStream(fullPath).pipe(res);
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({ server, baseUrl: `http://127.0.0.1:${port}` });
+    });
+  });
+}
+
+function buildMockMobileYouTubeHtml() {
+  // 1x1 transparent PNG data URI (sized by CSS on thumbnails)
+  const px = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Start Video - YouTube</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #0f0f0f; color: #fff; font-family: system-ui, sans-serif; padding-top: 220px; min-height: 2000px; }
+    /* Mirrors m.youtube.com sticky/fixed player with low z-index (z-index: 4) */
+    #player-container-id {
+      position: fixed; top: 0; left: 0; right: 0; height: 220px;
+      background: #000; z-index: 4;
+    }
+    #movie_player { width: 100%; height: 100%; position: relative; }
+    video { width: 100%; height: 100%; background: #111; }
+    .feed { padding: 12px; display: flex; flex-direction: column; gap: 16px; }
+    ytm-video-with-context-renderer { display: block; }
+    .media-item-thumbnail-container {
+      display: block; width: 100%; height: 200px; background: #222; position: relative; overflow: hidden;
+    }
+    .media-item-thumbnail-container img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    h3.media-item-headline { font-size: 15px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <ytm-app>
+    <div id="player-container-id" class="player-container">
+      <div id="movie_player" class="html5-video-player">
+        <video id="main-video" playsinline></video>
+      </div>
+    </div>
+
+    <div class="feed">
+      <ytm-video-with-context-renderer id="card-1">
+        <a id="link-1" class="media-item-thumbnail-container" href="https://m.youtube.com/watch?v=videoOne111">
+          <img src="${px}" alt="Video One Thumbnail" />
+        </a>
+        <h3 class="media-item-headline">First Queued Video</h3>
+      </ytm-video-with-context-renderer>
+
+      <ytm-video-with-context-renderer id="card-2">
+        <a id="link-2" class="media-item-thumbnail-container" href="https://m.youtube.com/watch?v=videoTwo222">
+          <img src="${px}" alt="Video Two Thumbnail" />
+        </a>
+        <h3 class="media-item-headline">Second Queued Video</h3>
+      </ytm-video-with-context-renderer>
+
+      <ytm-video-with-context-renderer id="card-3">
+        <a id="link-3" class="media-item-thumbnail-container" href="https://m.youtube.com/watch?v=videoThr333">
+          <img src="${px}" alt="Video Three Thumbnail" />
+        </a>
+        <h3 class="media-item-headline">Third Queued Video</h3>
+      </ytm-video-with-context-renderer>
+    </div>
+  </ytm-app>
+</body>
+</html>`;
+}
+
+const executablePath = findBrowserExecutable();
+
+test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-Off', { skip: !executablePath }, async (t) => {
+  const { server, baseUrl } = await startExtensionStaticServer();
+  const browser = await chromium.launch({
+    executablePath,
+    headless: true,
+    args: ['--autoplay-policy=no-user-gesture-required'],
+  });
+
+  t.after(async () => {
+    await browser.close();
+    server.close();
+  });
+
+  // Shared in-memory backend powered by the real queue-store.js state machine
+  let state = createInitialState();
+  const dispatchedMessages = [];
+
+  function handleExtensionMessage(msg, tabUrl) {
+    dispatchedMessages.push(msg);
+    switch (msg.type) {
+      case 'GET_STATE':
+        return { ok: true, state };
+      case 'GET_ACTIVE_TAB_MEDIA':
+        return {
+          ok: true,
+          tabId: 1,
+          media: {
+            url: tabUrl || 'https://m.youtube.com/watch?v=startVid000',
+            title: 'Start Video',
+            author: 'Test Channel',
+            thumbnail: '',
+            duration: 120,
+          },
+        };
+      case 'GET_TAB_CONTEXT': {
+        const pl = getActivePlaylist(state);
+        const nextItem = peekNextItem(state, msg.url || tabUrl);
+        return {
+          ok: true,
+          isPlayerTab: state.playerTabId === 1,
+          shouldAutoplay: state.playerTabId === 1 && state.playback.isPlaying,
+          inQueue: false,
+          queuedCanonicalUrls: pl.items.map((i) => i.canonicalUrl),
+          remainingCount: getRemainingCount(state),
+          currentItem: getCurrentItem(state),
+          nextItem,
+          hasNext: Boolean(nextItem),
+          hasPrev: pl.items.length > 1,
+          settings: state.settings,
+          playback: state.playback,
+          sleepTimer: state.sleepTimer,
+        };
+      }
+      case 'ADD_TO_QUEUE': {
+        const res = addToQueue(state, msg.item);
+        return { ok: true, ...res, state };
+      }
+      case 'PLAY_NEXT': {
+        const res = playNext(state, msg.item);
+        return { ok: true, ...res, state };
+      }
+      case 'SELECT_ITEM': {
+        const item = selectItem(state, { id: msg.id, index: msg.index });
+        state.playerTabId = 1;
+        return { ok: Boolean(item), item, state };
+      }
+      case 'REMOVE_ITEM': {
+        const res = removeItem(state, msg.id);
+        return { ok: true, ...res, state };
+      }
+      case 'MOVE_ITEM': {
+        const moved = moveItem(state, msg.fromIndex, msg.toIndex);
+        return { ok: moved, state };
+      }
+      case 'NEXT_TRACK': {
+        if (msg.adoptSenderTab) state.playerTabId = 1;
+        const res = advanceNext(state, { auto: Boolean(msg.auto) });
+        return { ok: true, advanced: Boolean(res.item), ...res, state };
+      }
+      case 'UPDATE_SETTINGS': {
+        updateSettings(state, msg.patch);
+        return { ok: true, settings: state.settings, state };
+      }
+      case 'CREATE_PLAYLIST': {
+        const pl = createPlaylist(state, msg.name);
+        return { ok: Boolean(pl), playlist: pl, state };
+      }
+      case 'SWITCH_PLAYLIST': {
+        const ok = switchPlaylist(state, msg.playlistId);
+        return { ok, state };
+      }
+      case 'REPORT_PROGRESS':
+        return { ok: true };
+      default:
+        return { ok: true, state };
+    }
+  }
+
+  // =========================================================================
+  // SUBTEST 1: Mobile YouTube Feed, Stacking, 48x48 `+`, Speed, Ads, Screen-Off
+  // =========================================================================
+  await t.test('m.youtube.com harness: stacking, 48x48 +, recycling, 2x..4x speed, ad guard, countdown, screen-off SPA', async () => {
+    state = createInitialState();
+    dispatchedMessages.length = 0;
+
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await context.newPage();
+
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Serve realistic m.youtube.com page via route interception so location.hostname === 'm.youtube.com'
+    await page.route('https://m.youtube.com/**', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: buildMockMobileYouTubeHtml(),
+      });
+    });
+
+    await page.exposeFunction('__testSendMessage', (msg, currentUrl) => handleExtensionMessage(msg, currentUrl));
+
+    // Inject controllable real Document.hidden + fake browser.runtime shim BEFORE page-world.js runs!
+    await page.addInitScript(() => {
+      window.__simActuallyHidden = false;
+      Object.defineProperty(Document.prototype, 'hidden', {
+        configurable: true,
+        get() {
+          return window.__simActuallyHidden;
+        },
+      });
+      Object.defineProperty(Document.prototype, 'visibilityState', {
+        configurable: true,
+        get() {
+          return window.__simActuallyHidden ? 'hidden' : 'visible';
+        },
+      });
+
+      const runtimeListeners = [];
+      window.__dispatchBgMessage = async (msg) => {
+        for (const fn of runtimeListeners) {
+          const out = await fn(msg);
+          if (out !== undefined) return out;
+        }
+        return undefined;
+      };
+
+      window.browser = {
+        runtime: {
+          sendMessage: (msg) => window.__testSendMessage(msg, location.href),
+          onMessage: { addListener: (fn) => runtimeListeners.push(fn) },
+          getURL: (p) => `https://m.youtube.com/${p}`,
+        },
+      };
+    });
+
+    // Inject REAL page-world.js at document_start
+    await page.addInitScript(PAGE_WORLD_SRC);
+
+    await page.goto('https://m.youtube.com/watch?v=startVid000', { waitUntil: 'domcontentloaded' });
+
+    // Wire up mock YouTube #movie_player API & controllable HTML5 <video> properties
+    await page.evaluate(() => {
+      const video = document.getElementById('main-video');
+      window.__vidState = {
+        currentTime: 5,
+        duration: 120,
+        paused: false,
+        ended: false,
+        playbackRate: 1.0,
+        readyState: 4,
+        muted: false,
+        playCalls: 0,
+        pauseCalls: 0,
+      };
+
+      Object.defineProperties(video, {
+        currentSrc: { configurable: true, get: () => 'blob:https://m.youtube.com/fake-stream' },
+        duration: { configurable: true, get: () => window.__vidState.duration },
+        currentTime: {
+          configurable: true,
+          get: () => window.__vidState.currentTime,
+          set: (v) => { window.__vidState.currentTime = v; },
+        },
+        paused: { configurable: true, get: () => window.__vidState.paused },
+        ended: { configurable: true, get: () => window.__vidState.ended },
+        readyState: { configurable: true, get: () => window.__vidState.readyState },
+        muted: {
+          configurable: true,
+          get: () => window.__vidState.muted,
+          set: (v) => { window.__vidState.muted = Boolean(v); },
+        },
+        playbackRate: {
+          configurable: true,
+          get: () => window.__vidState.playbackRate,
+          set: (v) => { window.__vidState.playbackRate = v; },
+        },
+      });
+      video.play = () => {
+        window.__vidState.playCalls += 1;
+        window.__vidState.paused = false;
+        video.dispatchEvent(new Event('play'));
+        return Promise.resolve();
+      };
+      video.pause = () => {
+        window.__vidState.pauseCalls += 1;
+        window.__vidState.paused = true;
+        video.dispatchEvent(new Event('pause'));
+      };
+
+      const player = document.getElementById('movie_player');
+      window.__ytPlayerCalls = [];
+      player.loadVideoById = (id) => {
+        window.__ytPlayerCalls.push({ fn: 'loadVideoById', id });
+        window.__vidState.currentTime = 0;
+        window.__vidState.ended = false;
+        window.__vidState.paused = false;
+      };
+      player.playVideo = () => {
+        window.__ytPlayerCalls.push({ fn: 'playVideo' });
+        window.__vidState.paused = false;
+      };
+      player.isMuted = () => window.__vidState.muted;
+      player.unMute = () => { window.__vidState.muted = false; };
+    });
+
+    // Inject REAL media-bridge.js
+    await page.addScriptTag({ content: MEDIA_BRIDGE_SRC });
+    await page.waitForSelector('.nq-thumb-btn', { timeout: 4000 });
+
+    // 1. Check thumbnail `+` button size (48x48) and that none were injected inside #player-container-id
+    const btnMetrics = await page.evaluate(() => {
+      const inPlayer = document.querySelectorAll('#player-container-id .nq-thumb-btn').length;
+      const btns = Array.from(document.querySelectorAll('.nq-thumb-btn'));
+      const rect = btns[0].getBoundingClientRect();
+      return { inPlayer, count: btns.length, width: rect.width, height: rect.height };
+    });
+    assert.equal(btnMetrics.inPlayer, 0, 'No + button inside active player');
+    assert.equal(btnMetrics.count, 3, 'All 3 feed thumbnails have + buttons');
+    assert.equal(Math.round(btnMetrics.width), 48, '+ button width is 48px');
+    assert.equal(Math.round(btnMetrics.height), 48, '+ button height is 48px');
+
+    // 2. Scroll card-1 underneath the fixed 220px sticky player & verify elementFromPoint hits the PLAYER (not +)
+    const stackingResult = await page.evaluate(() => {
+      const btn = document.querySelector('#card-1 .nq-thumb-btn');
+      const initialRect = btn.getBoundingClientRect();
+      // Scroll so card-1's `+` button sits right at y = 100 (middle of the 220px sticky player)
+      window.scrollTo(0, initialRect.top - 100);
+      const afterRect = btn.getBoundingClientRect();
+      const cx = afterRect.left + afterRect.width / 2;
+      const cy = afterRect.top + afterRect.height / 2;
+      const topEl = document.elementFromPoint(cx, cy);
+      return {
+        scrolledY: Math.round(cy),
+        topElementId: topEl?.id || '',
+        isInsidePlayer: Boolean(topEl?.closest('#player-container-id')),
+        isThumbBtn: Boolean(topEl?.classList?.contains('nq-thumb-btn')),
+      };
+    });
+    assert.equal(stackingResult.isInsidePlayer, true, 'Sticky player stays ABOVE scrolling + button');
+    assert.equal(stackingResult.isThumbBtn, false, '+ button does NOT bleed over the playing video');
+
+    // Scroll back to top so cards are clickable
+    await page.evaluate(() => window.scrollTo(0, 0));
+
+    // 3. Tap `+` on Card 1 -> added to queue, flips to ✓, toast appears with Play Next
+    await page.click('#card-1 .nq-thumb-btn');
+    await page.waitForTimeout(150);
+    assert.equal(getActivePlaylist(state).items.length, 1);
+    assert.equal(getActivePlaylist(state).items[0].url, 'https://m.youtube.com/watch?v=videoOne111');
+    const card1Text = await page.textContent('#card-1 .nq-thumb-btn');
+    assert.equal(card1Text, '✓');
+
+    // Tap `+` on Card 2, then tap `⏭ Play Next` inside the toast to promote Video 2 ahead of Video 1!
+    await page.click('#card-2 .nq-thumb-btn');
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+      const toastHost = document.getElementById('nextqueue-thumb-toast');
+      toastHost.shadowRoot.querySelector('button').click();
+    });
+    await page.waitForTimeout(150);
+    assert.deepEqual(
+      getActivePlaylist(state).items.map((i) => i.url),
+      ['https://m.youtube.com/watch?v=videoTwo222', 'https://m.youtube.com/watch?v=videoOne111'],
+    );
+
+    // 4. DOM recycling test: mutate #link-3 href to a brand-new video and tap its existing `+` button
+    await page.evaluate(() => {
+      document.getElementById('link-3').setAttribute('href', 'https://m.youtube.com/watch?v=recycled999');
+    });
+    await page.click('#card-3 .nq-thumb-btn');
+    await page.waitForTimeout(150);
+    assert.equal(
+      getActivePlaylist(state).items[2].url,
+      'https://m.youtube.com/watch?v=recycled999',
+      'Recycled card queues live href, not stale closure URL',
+    );
+
+    // 5. One-Tap 2x Toggle + `+` Faster Stepper (up to 4x) + anti-clamping resistance
+    const speedResults = await page.evaluate(async () => {
+      const getPillButtons = () =>
+        Array.from(document.getElementById('nextqueue-floating-pill-host').shadowRoot.querySelectorAll('button'));
+      const video = document.getElementById('main-video');
+
+      // Tap `2×`
+      getPillButtons().find((b) => b.textContent === '2×').click();
+      const after2x = video.playbackRate;
+
+      // Tap `+` 5 times: 2.25 -> 2.5 -> 3 -> 3.5 -> 4
+      const stepped = [];
+      for (let i = 0; i < 5; i++) {
+        getPillButtons().find((b) => b.textContent === '+').click();
+        stepped.push(video.playbackRate);
+      }
+
+      // Simulate YouTube clamping playbackRate back to 1.0
+      video.playbackRate = 1.0;
+      video.dispatchEvent(new Event('ratechange'));
+      const afterClampResist = video.playbackRate;
+
+      // One tap on `4×` resets to 1.0
+      getPillButtons().find((b) => b.textContent === '4×').click();
+      const afterReset = video.playbackRate;
+
+      return { after2x, stepped, afterClampResist, afterReset };
+    });
+    assert.equal(speedResults.after2x, 2);
+    assert.deepEqual(speedResults.stepped, [2.25, 2.5, 3, 3.5, 4]);
+    assert.equal(speedResults.afterClampResist, 4, 'Resists YouTube clamping speed > 2x');
+    assert.equal(speedResults.afterReset, 1, 'One tap returns to 1x');
+
+    // 6. YouTube Ad Guard: `.ad-showing` near end must NEVER show Up Next or fire NEXT_TRACK
+    const nextCallsBeforeAd = dispatchedMessages.filter((m) => m.type === 'NEXT_TRACK').length;
+    const adCheck = await page.evaluate(() => {
+      const player = document.getElementById('movie_player');
+      const video = document.getElementById('main-video');
+      player.classList.add('ad-showing');
+      window.__vidState.duration = 15;
+      window.__vidState.currentTime = 14.6;
+      video.dispatchEvent(new Event('timeupdate'));
+      const countdownShown = Boolean(document.getElementById('nextqueue-upnext-countdown'));
+      video.dispatchEvent(new Event('ended'));
+      player.classList.remove('ad-showing');
+      return { countdownShown };
+    });
+    await page.waitForTimeout(100);
+    assert.equal(adCheck.countdownShown, false, 'No Up Next countdown during YouTube ad');
+    assert.equal(
+      dispatchedMessages.filter((m) => m.type === 'NEXT_TRACK').length,
+      nextCallsBeforeAd,
+      'YouTube ad end never triggers queue skip',
+    );
+
+    // 7. Real video nearing end -> "UP NEXT IN 5s" banner appears -> hijacks cleanly ONCE without pausing
+    const countdownCheck = await page.evaluate(() => {
+      const video = document.getElementById('main-video');
+      window.__vidState.duration = 120;
+      window.__vidState.currentTime = 115.5; // 4.5s left
+      video.dispatchEvent(new Event('timeupdate'));
+      const host = document.getElementById('nextqueue-upnext-countdown');
+      const text = host?.shadowRoot?.textContent || '';
+      return { visible: Boolean(host), text };
+    });
+    assert.equal(countdownCheck.visible, true, 'Up Next countdown appears in final 6 seconds');
+    assert.match(countdownCheck.text, /UP NEXT IN 5s/);
+    assert.match(countdownCheck.text, /Second Queued Video/);
+
+    // Now simulate hitting final 0.5s AND immediate ended event -> must fire NEXT_TRACK ONCE and NOT pause!
+    const pauseBefore = await page.evaluate(() => window.__vidState.pauseCalls);
+    await page.evaluate(() => {
+      const video = document.getElementById('main-video');
+      window.__vidState.currentTime = 119.5;
+      video.dispatchEvent(new Event('timeupdate'));
+      window.__vidState.currentTime = 119.7;
+      video.dispatchEvent(new Event('timeupdate'));
+      window.__vidState.ended = true;
+      video.dispatchEvent(new Event('ended'));
+    });
+    await page.waitForTimeout(150);
+    const nextCallsAfterEnd = dispatchedMessages.filter((m) => m.type === 'NEXT_TRACK').length;
+    const pauseAfter = await page.evaluate(() => window.__vidState.pauseCalls);
+    assert.equal(nextCallsAfterEnd - nextCallsBeforeAd, 1, 'Double-skip lock prevents duplicate NEXT_TRACK');
+    assert.equal(pauseAfter, pauseBefore, 'Does NOT call pause() before switching (preserves Android wake-lock)');
+
+    // 8. Screen-OFF test: Page Visibility spoofed + background SPA uses loadVideoById directly!
+    const screenOffRes = await page.evaluate(async () => {
+      let siteSawVisibilityEvent = false;
+      document.addEventListener('visibilitychange', () => {
+        siteSawVisibilityEvent = true;
+      });
+
+      // Turn Android screen OFF
+      window.__simActuallyHidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      const reportedHidden = document.hidden;
+      const reportedVis = document.visibilityState;
+
+      // Trigger SPA navigate while screen is OFF
+      window.__ytPlayerCalls = [];
+      const spaRes = await window.__dispatchBgMessage({
+        type: 'NEXTQUEUE_SPA_NAVIGATE_YT',
+        videoId: 'videoTwo222',
+        item: { url: 'https://m.youtube.com/watch?v=videoTwo222', title: 'Second Queued Video' },
+        settings: { playbackRate: 1.0, backgroundPlayFix: true, autoAdvance: true },
+        hasNext: true,
+        hasPrev: true,
+      });
+
+      return {
+        siteSawVisibilityEvent,
+        reportedHidden,
+        reportedVis,
+        spaRes,
+        playerCalls: window.__ytPlayerCalls,
+        newHref: location.href,
+      };
+    });
+
+    assert.equal(screenOffRes.siteSawVisibilityEvent, false, 'Site visibilitychange event is blocked');
+    assert.equal(screenOffRes.reportedHidden, false, 'document.hidden stays false when screen is off');
+    assert.equal(screenOffRes.reportedVis, 'visible', 'document.visibilityState stays visible');
+    assert.equal(screenOffRes.spaRes.handled, true, 'SPA navigation succeeded with screen off');
+    assert.equal(
+      screenOffRes.playerCalls.some((c) => c.fn === 'loadVideoById' && c.id === 'videoTwo222'),
+      true,
+      'Screen-off transition uses direct movie_player.loadVideoById (bypasses paused rAF)',
+    );
+    assert.match(screenOffRes.newHref, /videoTwo222/, 'URL updated cleanly to next video');
+    assert.deepEqual(pageErrors, [], 'Zero uncaught page errors');
+
+    await context.close();
+  });
+
+  // =========================================================================
+  // SUBTEST 2: Mobile Popup UI & Player UI End-to-End Interactive Smoke Test
+  // =========================================================================
+  await t.test('Popup & Player UIs render cleanly at mobile width (390px) with full interactions', async () => {
+    state = createInitialState();
+    addToQueue(state, { url: 'https://m.youtube.com/watch?v=alpha111111', title: 'Alpha Video' });
+    addToQueue(state, { url: 'https://m.youtube.com/watch?v=beta2222222', title: 'Beta Video' });
+
+    const context = await browser.newContext({ viewport: { width: 390, height: 740 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+
+    await page.exposeFunction('__testSendMessage', (msg) => handleExtensionMessage(msg, 'https://m.youtube.com/watch?v=alpha111111'));
+    await page.addInitScript(() => {
+      window.browser = {
+        runtime: {
+          sendMessage: (msg) => window.__testSendMessage(msg),
+          onMessage: { addListener: () => {} },
+          getURL: (p) => p,
+        },
+        permissions: {
+          contains: async () => true,
+          request: async () => true,
+        },
+      };
+    });
+
+    // Test Popup
+    await page.goto(`${baseUrl}/src/popup/popup.html`, { waitUntil: 'networkidle' });
+    await page.waitForSelector('.queue-item');
+    assert.equal(await page.locator('.queue-item').count(), 2);
+
+    // Move Beta up above Alpha
+    await page.click('.queue-item:nth-child(2) button[title="Move Up"]');
+    await page.waitForTimeout(100);
+    const firstTitle = await page.textContent('.queue-item:nth-child(1) .item-title');
+    assert.match(firstTitle, /Beta Video/);
+
+    // Switch to Settings tab and verify new v1.1+ toggles exist and toggle cleanly
+    await page.click('button[data-tab="settings"]');
+    assert.equal(await page.isChecked('#set-thumb-btns'), true);
+    assert.equal(await page.isChecked('#set-upnext-countdown'), true);
+    await page.click('#set-thumb-btns');
+    await page.waitForTimeout(100);
+    assert.equal(state.settings.showThumbnailButtons, false);
+
+    // Test Player Page
+    await page.goto(`${baseUrl}/src/player/player.html`, { waitUntil: 'networkidle' });
+    await page.waitForSelector('.queue-item');
+    assert.equal(await page.locator('.queue-item').count(), 2);
+
+    assert.deepEqual(errors, [], 'Zero console/page errors in Popup & Player UIs');
+    await context.close();
+  });
+});

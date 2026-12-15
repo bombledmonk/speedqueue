@@ -1,0 +1,388 @@
+/**
+ * SpeedQueue MAIN-world script (runs at document_start in page JS context).
+ *
+ * Responsibilities:
+ * 1. Background Play Fix: Prevents media sites (YouTube, Vimeo, SoundCloud, etc.)
+ *    from pausing video/audio when switching tabs, switching apps, or locking
+ *    the Android screen.
+ * 2. MediaSession Bridge: Wires lock-screen / notification / Bluetooth
+ *    `nexttrack` & `previoustrack` controls to SpeedQueue.
+ * 3. Screen-Off Safe YouTube SPA Navigation (`loadVideoById` / `yt-navigate`) +
+ *    Silent Audio Keep-Alive Pulse across track transitions so Firefox Android
+ *    never drops the background audio wake-lock between videos.
+ */
+
+(function initNextQueuePageWorld() {
+  if (window.__nextQueuePageWorldInit) return;
+  window.__nextQueuePageWorldInit = true;
+
+  const CHANNEL = '__nextqueue_bridge_v1__';
+  let backgroundPlayFixEnabled = true;
+  let isPlayerTab = false;
+  let hasNext = false;
+  let hasPrev = false;
+
+  // Capture original Page Visibility descriptors before overriding them
+  const origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+  const origVisDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+
+  function isPageActuallyHidden() {
+    try {
+      if (origHiddenDesc && typeof origHiddenDesc.get === 'function') {
+        return Boolean(origHiddenDesc.get.call(document));
+      }
+      if (origVisDesc && typeof origVisDesc.get === 'function') {
+        return origVisDesc.get.call(document) === 'hidden';
+      }
+    } catch {
+      // Ignore
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // Silent AudioContext Keep-Alive (bridges the 1-3s gap between tracks
+  // when the Android screen is off so OS audio focus / wake-lock stays alive)
+  // -------------------------------------------------------------------------
+  let keepAliveCtx = null;
+  let keepAliveOsc = null;
+  let keepAliveTimer = null;
+
+  function stopTransitionKeepAlive() {
+    if (keepAliveTimer) {
+      clearTimeout(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+    if (keepAliveOsc) {
+      try {
+        keepAliveOsc.stop();
+        keepAliveOsc.disconnect();
+      } catch {
+        // Ignore
+      }
+      keepAliveOsc = null;
+    }
+    if (keepAliveCtx) {
+      try {
+        keepAliveCtx.close();
+      } catch {
+        // Ignore
+      }
+      keepAliveCtx = null;
+    }
+  }
+
+  function startTransitionKeepAlive(maxMs = 12000) {
+    stopTransitionKeepAlive();
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 180;
+      gain.gain.value = 0.00001; // Effectively silent, keeps audio pipeline active
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      keepAliveCtx = ctx;
+      keepAliveOsc = osc;
+      keepAliveTimer = setTimeout(stopTransitionKeepAlive, maxMs);
+    } catch {
+      // AudioContext may be blocked if no user gesture yet — ignore cleanly
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // YouTube MAIN-world SPA Navigation & Play Kick
+  // -------------------------------------------------------------------------
+  function getYouTubePlayer() {
+    return (
+      document.getElementById('movie_player') ||
+      document.querySelector('.html5-video-player') ||
+      null
+    );
+  }
+
+  function kickPlaybackInPageWorld() {
+    const player = getYouTubePlayer();
+    const video = document.querySelector('video, audio');
+
+    if (player) {
+      try {
+        if (typeof player.isMuted === 'function' && player.isMuted() && typeof player.unMute === 'function') {
+          player.unMute();
+        }
+      } catch {
+        // Ignore
+      }
+      try {
+        if (typeof player.playVideo === 'function') {
+          player.playVideo();
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (video && video.paused) {
+      try {
+        const p = video.play();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (video && video.paused) {
+      const playBtn = document.querySelector(
+        '.ytp-large-play-button, button.player-control-play-pause-icon[aria-label*="Play" i], button[aria-label="Play video" i]',
+      );
+      if (playBtn && playBtn.offsetParent !== null) {
+        try {
+          playBtn.click();
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+
+  function tryDirectPlayerLoad(videoId, watchUrl) {
+    const player = getYouTubePlayer();
+    if (!player || typeof player.loadVideoById !== 'function') return false;
+    try {
+      player.loadVideoById(videoId);
+      if (typeof player.playVideo === 'function') player.playVideo();
+      try {
+        history.replaceState(history.state || {}, '', watchUrl);
+      } catch {
+        // Ignore history restrictions
+      }
+      setTimeout(kickPlaybackInPageWorld, 250);
+      setTimeout(kickPlaybackInPageWorld, 900);
+      setTimeout(kickPlaybackInPageWorld, 1800);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function spaNavigateYouTube(videoId, requestId) {
+    const reply = (handled, strategy = 'none') => {
+      window.postMessage(
+        { channel: CHANNEL, from: 'page', type: 'SPA_NAVIGATE_RESULT', requestId, handled, strategy },
+        '*',
+      );
+    };
+
+    if (!videoId || !/(^|\.)youtube\.com$/i.test(location.hostname)) {
+      reply(false, 'not-youtube');
+      return;
+    }
+
+    startTransitionKeepAlive(12000);
+    const watchUrl = `/watch?v=${encodeURIComponent(videoId)}`;
+
+    // CRITICAL FOR SCREEN-OFF ON ANDROID:
+    // When the screen is actually OFF / tab is backgrounded, `yt-navigate` on m.youtube.com
+    // relies on requestAnimationFrame (which Android pauses!). `player.loadVideoById()`
+    // talks directly to the media thread and loads + plays audio even with the screen OFF!
+    if (isPageActuallyHidden()) {
+      if (tryDirectPlayerLoad(videoId, watchUrl)) {
+        reply(true, 'loadVideoById-background');
+        return;
+      }
+    }
+
+    const startHref = location.href;
+
+    // Screen is ON: try YouTube's internal SPA router first so title/comments/URL update cleanly
+    const app = document.querySelector('ytd-app, ytm-app');
+    if (app) {
+      try {
+        const endpoint = {
+          commandMetadata: {
+            webCommandMetadata: {
+              url: watchUrl,
+              webPageType: 'WEB_PAGE_TYPE_WATCH',
+              rootVe: 3832,
+            },
+          },
+          watchEndpoint: { videoId },
+        };
+        if (typeof app.fire === 'function') {
+          app.fire('yt-navigate', { endpoint });
+        } else {
+          app.dispatchEvent(
+            new CustomEvent('yt-navigate', {
+              bubbles: true,
+              composed: true,
+              detail: { endpoint },
+            }),
+          );
+        }
+      } catch {
+        // Fall through to direct player load
+      }
+    }
+
+    setTimeout(() => {
+      if (location.href !== startHref && location.href.includes(videoId)) {
+        setTimeout(kickPlaybackInPageWorld, 250);
+        setTimeout(kickPlaybackInPageWorld, 900);
+        setTimeout(kickPlaybackInPageWorld, 1800);
+        reply(true, 'yt-navigate');
+        return;
+      }
+
+      // Fallback to direct player.loadVideoById
+      if (tryDirectPlayerLoad(videoId, watchUrl)) {
+        reply(true, 'loadVideoById-fallback');
+        return;
+      }
+
+      reply(false, 'fallback-tab-update');
+    }, 380);
+  }
+
+  // -------------------------------------------------------------------------
+  // 1. Background Play Fix (Page Visibility + Pagehide + Freeze suppression)
+  // -------------------------------------------------------------------------
+  try {
+    Object.defineProperty(Document.prototype, 'hidden', {
+      configurable: true,
+      get() {
+        if (backgroundPlayFixEnabled) return false;
+        return origHiddenDesc?.get ? origHiddenDesc.get.call(this) : false;
+      },
+    });
+    Object.defineProperty(Document.prototype, 'visibilityState', {
+      configurable: true,
+      get() {
+        if (backgroundPlayFixEnabled) return 'visible';
+        return origVisDesc?.get ? origVisDesc.get.call(this) : 'visible';
+      },
+    });
+  } catch {
+    // Fallback to event interception below
+  }
+
+  const blockedDocEvents = [
+    'visibilitychange',
+    'webkitvisibilitychange',
+    'mozvisibilitychange',
+    'freeze',
+  ];
+  for (const evtName of blockedDocEvents) {
+    document.addEventListener(
+      evtName,
+      (e) => {
+        if (!backgroundPlayFixEnabled) return;
+        e.stopImmediatePropagation();
+      },
+      true,
+    );
+    window.addEventListener(
+      evtName,
+      (e) => {
+        if (!backgroundPlayFixEnabled) return;
+        e.stopImmediatePropagation();
+      },
+      true,
+    );
+  }
+
+  window.addEventListener(
+    'pagehide',
+    (e) => {
+      if (!backgroundPlayFixEnabled) return;
+      const hasPlayingMedia = Array.from(document.querySelectorAll('video, audio')).some(
+        (m) => !m.paused && !m.ended,
+      );
+      if (hasPlayingMedia || isPlayerTab) {
+        e.stopImmediatePropagation();
+      }
+    },
+    true,
+  );
+
+  // -------------------------------------------------------------------------
+  // 2. MediaSession Lock-Screen & Bluetooth Next/Prev Override
+  // -------------------------------------------------------------------------
+  const mediaSession = navigator.mediaSession;
+  let origSetActionHandler = null;
+  const siteHandlers = new Map();
+
+  function applyQueueMediaSessionHandlers() {
+    if (!origSetActionHandler) return;
+    try {
+      if (isPlayerTab) {
+        origSetActionHandler('nexttrack', hasNext ? () => postMediaAction('next') : null);
+        origSetActionHandler('previoustrack', hasPrev ? () => postMediaAction('prev') : null);
+      } else {
+        if (siteHandlers.has('nexttrack')) {
+          origSetActionHandler('nexttrack', siteHandlers.get('nexttrack'));
+        }
+        if (siteHandlers.has('previoustrack')) {
+          origSetActionHandler('previoustrack', siteHandlers.get('previoustrack'));
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  function postMediaAction(action) {
+    window.postMessage({ channel: CHANNEL, from: 'page', type: 'MEDIA_SESSION_ACTION', action }, '*');
+  }
+
+  if (mediaSession && typeof mediaSession.setActionHandler === 'function') {
+    origSetActionHandler = mediaSession.setActionHandler.bind(mediaSession);
+    try {
+      mediaSession.setActionHandler = function patchedSetActionHandler(action, handler) {
+        siteHandlers.set(action, handler);
+        if (isPlayerTab && (action === 'nexttrack' || action === 'previoustrack')) {
+          applyQueueMediaSessionHandlers();
+          return;
+        }
+        return origSetActionHandler(action, handler);
+      };
+    } catch {
+      // Ignore
+    }
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.channel !== CHANNEL || data.from !== 'content') return;
+
+    if (data.type === 'CONFIG') {
+      if (typeof data.backgroundPlayFix === 'boolean') {
+        backgroundPlayFixEnabled = data.backgroundPlayFix;
+      }
+      if (typeof data.isPlayerTab === 'boolean') {
+        isPlayerTab = data.isPlayerTab;
+      }
+      if (typeof data.hasNext === 'boolean') {
+        hasNext = data.hasNext;
+      }
+      if (typeof data.hasPrev === 'boolean') {
+        hasPrev = data.hasPrev;
+      }
+      applyQueueMediaSessionHandlers();
+    } else if (data.type === 'KICK_PLAY') {
+      kickPlaybackInPageWorld();
+    } else if (data.type === 'START_KEEPALIVE') {
+      startTransitionKeepAlive(12000);
+    } else if (data.type === 'STOP_KEEPALIVE') {
+      stopTransitionKeepAlive();
+    } else if (data.type === 'SPA_NAVIGATE_YT') {
+      spaNavigateYouTube(data.videoId, data.requestId);
+    }
+  });
+})();

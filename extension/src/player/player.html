@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>SpeedQueue Player</title>
+  <link rel="stylesheet" href="player.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="header">
+      <div class="brand">
+        <img src="../../icons/icon-48.png" alt="SpeedQueue" class="brand-icon" />
+        <div>
+          <h1>SpeedQueue</h1>
+          <div class="subtitle">Universal Media Queue &amp; Speed Player</div>
+        </div>
+      </div>
+      <select id="playlist-select" class="playlist-select" aria-label="Playlist"></select>
+    </header>
+
+    <main class="layout">
+      <!-- Media Player Stage -->
+      <section class="stage-card">
+        <!-- Direct HTML5 Player (shown for direct MP3/MP4/WebM/podcast URLs) -->
+        <div id="direct-stage" class="direct-stage hidden">
+          <video id="native-video" class="media-el hidden" controls playsinline></video>
+          <div id="audio-art-wrap" class="audio-art-wrap hidden">
+            <img id="audio-art" class="audio-art" alt="" />
+            <audio id="native-audio" class="audio-el" controls></audio>
+          </div>
+          <div id="autoplay-banner" class="autoplay-banner hidden">
+            <span>Tap to begin playback</span>
+            <button id="btn-start-direct" class="btn-primary btn-sm">▶ Start</button>
+          </div>
+        </div>
+
+        <!-- Web-Tab Now Playing Banner (shown when playing YouTube/Vimeo/SoundCloud in Player Tab) -->
+        <div id="web-stage" class="web-stage">
+          <img id="stage-thumb" class="stage-thumb" alt="" />
+          <div class="stage-info">
+            <div class="eyebrow">NOW PLAYING</div>
+            <div id="stage-title" class="stage-title">Nothing Playing</div>
+            <div id="stage-author" class="stage-author">Add any video, audio, or podcast URL below</div>
+          </div>
+          <button id="btn-jump-tab" class="btn-secondary btn-sm">Open Media Tab ↗</button>
+        </div>
+
+        <!-- Unified Scrubber & Transport -->
+        <div class="controls-box">
+          <input id="seek-bar" type="range" min="0" max="100" value="0" step="1" aria-label="Seek" />
+          <div class="times">
+            <span id="time-cur">0:00</span>
+            <span id="time-dur">0:00</span>
+          </div>
+
+          <div class="transport">
+            <button id="btn-shuffle" class="ctrl-btn" title="Shuffle">🔀</button>
+            <button id="btn-seek-back" class="ctrl-btn" title="Back 15s">↺15</button>
+            <button id="btn-prev" class="ctrl-btn" title="Previous">⏮</button>
+            <button id="btn-play" class="play-btn" title="Play / Pause">▶</button>
+            <button id="btn-next" class="ctrl-btn" title="Next">⏭</button>
+            <button id="btn-seek-fwd" class="ctrl-btn" title="Forward 15s">15↻</button>
+            <button id="btn-repeat" class="ctrl-btn" title="Repeat">🔁</button>
+          </div>
+
+          <div class="chip-row">
+            <button id="btn-rate" class="chip">Speed: 1.0×</button>
+            <select id="sleep-select" class="chip" aria-label="Sleep Timer">
+              <option value="off">🌙 Sleep: Off</option>
+              <option value="end_of_track">🌙 End of track</option>
+              <option value="15">🌙 15 min</option>
+              <option value="30">🌙 30 min</option>
+              <option value="45">🌙 45 min</option>
+              <option value="60">🌙 60 min</option>
+            </select>
+            <button id="btn-pip" class="chip hidden">PiP</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Queue Management Panel -->
+      <section class="queue-panel">
+        <form id="add-url-form" class="add-form">
+          <input id="add-url-input" type="url" placeholder="Paste any YouTube, podcast, MP3, or video URL…" required />
+          <button type="button" id="btn-add-next" class="btn-primary">⏭ Play Next</button>
+          <button type="submit" class="btn-secondary">+ Queue</button>
+        </form>
+
+        <div class="queue-header">
+          <h2 id="queue-title">Up Next (0)</h2>
+          <div class="queue-tools">
+            <button id="btn-clear-played" class="text-btn">Clear Played</button>
+            <button id="btn-clear-all" class="text-btn danger">Clear All</button>
+          </div>
+        </div>
+
+        <ul id="queue-list" class="queue-list"></ul>
+        <div id="queue-empty" class="empty hidden">
+          Your queue is empty. Paste a link above or tap the + button on video thumbnails anywhere on the web!
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+  <script type="module" src="player.js"></script>
+</body>
+</html>
