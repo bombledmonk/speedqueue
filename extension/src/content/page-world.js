@@ -14,13 +14,50 @@
 
 (function initNextQueuePageWorld() {
   if (window.__nextQueuePageWorldInit) return;
+  // Never run on XML/SVG/non-HTML documents
+  try {
+    if (document.contentType && !/^(text\/html|application\/xhtml\+xml)$/i.test(document.contentType)) {
+      return;
+    }
+  } catch {
+    // Ignore and continue
+  }
   window.__nextQueuePageWorldInit = true;
 
   const CHANNEL = '__nextqueue_bridge_v1__';
-  let backgroundPlayFixEnabled = true;
+  // Off by default: only enabled by a CONFIG message from the content script when the
+  // current page actually has media (or is the active player tab). This prevents the
+  // visibility override from ever affecting non-media/banking/SSO pages.
+  let backgroundPlayFixEnabled = false;
   let isPlayerTab = false;
   let hasNext = false;
   let hasPrev = false;
+  let autoUnmuteUntil = 0;
+  let userMutedAtTransition = false;
+
+  function postToPage(message) {
+    try {
+      window.postMessage(message, location.origin);
+    } catch {
+      // Ignore restricted/opaque origins
+    }
+  }
+
+  function pageHasMediaElement() {
+    try {
+      return Boolean(document.querySelector('video, audio'));
+    } catch {
+      return false;
+    }
+  }
+
+  function getYouTubePlayer() {
+    return (
+      document.getElementById('movie_player') ||
+      document.querySelector('.html5-video-player') ||
+      null
+    );
+  }
 
   // Capture original Page Visibility descriptors before overriding them
   const origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
@@ -99,21 +136,61 @@
   // -------------------------------------------------------------------------
   // YouTube MAIN-world SPA Navigation & Play Kick
   // -------------------------------------------------------------------------
-  function getYouTubePlayer() {
-    return (
-      document.getElementById('movie_player') ||
-      document.querySelector('.html5-video-player') ||
-      null
-    );
+  function captureMuteStateForTransition() {
+    const player = getYouTubePlayer();
+    let mutedNow = false;
+    try {
+      mutedNow = Boolean(player && typeof player.isMuted === 'function' && player.isMuted());
+    } catch {
+      // Ignore
+    }
+    if (mutedNow) {
+      userMutedAtTransition = true;
+      autoUnmuteUntil = 0;
+    } else {
+      userMutedAtTransition = false;
+      autoUnmuteUntil = Date.now() + 6000;
+    }
   }
 
-  function kickPlaybackInPageWorld() {
+  // Remember when the user intentionally toggles YouTube's mute control so we don't
+  // override their preference during later queue transitions.
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (!event.isTrusted) return;
+      const target = event.target;
+      if (!target || typeof target.closest !== 'function') return;
+      if (!target.closest('.ytp-mute-button, [class*="mute-button"], button[aria-label*="mute" i]')) return;
+      setTimeout(() => {
+        try {
+          const player = getYouTubePlayer();
+          if (player && typeof player.isMuted === 'function') {
+            userMutedAtTransition = Boolean(player.isMuted());
+            if (userMutedAtTransition) autoUnmuteUntil = 0;
+          }
+        } catch {
+          // Ignore
+        }
+      }, 300);
+    },
+    true,
+  );
+
+  function kickPlaybackInPageWorld(permitInitialUnmute = false) {
     const player = getYouTubePlayer();
     const video = document.querySelector('video, audio');
 
     if (player) {
       try {
-        if (typeof player.isMuted === 'function' && player.isMuted() && typeof player.unMute === 'function') {
+        const canAutoUnmute =
+          !userMutedAtTransition && (permitInitialUnmute || Date.now() < autoUnmuteUntil);
+        if (
+          canAutoUnmute &&
+          typeof player.isMuted === 'function' &&
+          player.isMuted() &&
+          typeof player.unMute === 'function'
+        ) {
           player.unMute();
         }
       } catch {
@@ -155,6 +232,7 @@
     const player = getYouTubePlayer();
     if (!player || typeof player.loadVideoById !== 'function') return false;
     try {
+      captureMuteStateForTransition();
       player.loadVideoById(videoId);
       if (typeof player.playVideo === 'function') player.playVideo();
       try {
@@ -173,18 +251,27 @@
 
   function spaNavigateYouTube(videoId, requestId) {
     const reply = (handled, strategy = 'none') => {
-      window.postMessage(
-        { channel: CHANNEL, from: 'page', type: 'SPA_NAVIGATE_RESULT', requestId, handled, strategy },
-        '*',
-      );
+      postToPage({
+        channel: CHANNEL,
+        from: 'page',
+        type: 'SPA_NAVIGATE_RESULT',
+        requestId,
+        handled,
+        strategy,
+      });
     };
 
-    if (!videoId || !/(^|\.)youtube\.com$/i.test(location.hostname)) {
+    if (
+      typeof videoId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{6,15}$/.test(videoId) ||
+      !/(^|\.)youtube\.com$/i.test(location.hostname)
+    ) {
       reply(false, 'not-youtube');
       return;
     }
 
     startTransitionKeepAlive(12000);
+    captureMuteStateForTransition();
     const watchUrl = `/watch?v=${encodeURIComponent(videoId)}`;
 
     // CRITICAL FOR SCREEN-OFF ON ANDROID:
@@ -337,7 +424,7 @@
   }
 
   function postMediaAction(action) {
-    window.postMessage({ channel: CHANNEL, from: 'page', type: 'MEDIA_SESSION_ACTION', action }, '*');
+    postToPage({ channel: CHANNEL, from: 'page', type: 'MEDIA_SESSION_ACTION', action });
   }
 
   if (mediaSession && typeof mediaSession.setActionHandler === 'function') {
@@ -358,13 +445,11 @@
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
+    if (event.origin !== location.origin) return;
     const data = event.data;
     if (!data || data.channel !== CHANNEL || data.from !== 'content') return;
 
     if (data.type === 'CONFIG') {
-      if (typeof data.backgroundPlayFix === 'boolean') {
-        backgroundPlayFixEnabled = data.backgroundPlayFix;
-      }
       if (typeof data.isPlayerTab === 'boolean') {
         isPlayerTab = data.isPlayerTab;
       }
@@ -374,9 +459,13 @@
       if (typeof data.hasPrev === 'boolean') {
         hasPrev = data.hasPrev;
       }
+      if (typeof data.backgroundPlayFix === 'boolean') {
+        // Only allow visibility suppression on the player tab or pages that actually have media.
+        backgroundPlayFixEnabled = data.backgroundPlayFix && (isPlayerTab || pageHasMediaElement());
+      }
       applyQueueMediaSessionHandlers();
     } else if (data.type === 'KICK_PLAY') {
-      kickPlaybackInPageWorld();
+      kickPlaybackInPageWorld(true);
     } else if (data.type === 'START_KEEPALIVE') {
       startTransitionKeepAlive(12000);
     } else if (data.type === 'STOP_KEEPALIVE') {

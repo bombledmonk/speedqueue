@@ -148,6 +148,23 @@ function buildMockMobileYouTubeHtml() {
 
 const executablePath = findBrowserExecutable();
 
+async function clickClosedShadowButton(page, hostSelector, text) {
+  const point = await page.evaluate(
+    ({ hostSelector: sel, text: label }) => {
+      const host = document.querySelector(sel);
+      const root = host && window.__closedShadowRoots?.get(host);
+      if (!root) return null;
+      const btn = Array.from(root.querySelectorAll('button')).find((b) => b.textContent === label);
+      if (!btn) return null;
+      const rect = btn.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    },
+    { hostSelector, text },
+  );
+  assert.ok(point, `Expected trusted-click target button "${text}" inside ${hostSelector}`);
+  await page.mouse.click(point.x, point.y);
+}
+
 test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-Off', { skip: !executablePath }, async (t) => {
   const { server, baseUrl } = await startExtensionStaticServer();
   const browser = await chromium.launch({
@@ -231,6 +248,10 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
         updateSettings(state, msg.patch);
         return { ok: true, settings: state.settings, state };
       }
+      case 'SET_PLAYBACK_RATE': {
+        state.settings.playbackRate = msg.rate;
+        return { ok: true, playbackRate: msg.rate, state };
+      }
       case 'CREATE_PLAYLIST': {
         const pl = createPlaylist(state, msg.name);
         return { ok: Boolean(pl), playlist: pl, state };
@@ -305,6 +326,17 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
           onMessage: { addListener: (fn) => runtimeListeners.push(fn) },
           getURL: (p) => `https://m.youtube.com/${p}`,
         },
+      };
+    });
+
+    // Capture closed shadow roots for test-only trusted-click coordinate lookup
+    await page.addInitScript(() => {
+      window.__closedShadowRoots = new WeakMap();
+      const origAttachShadow = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function patchedAttachShadow(init) {
+        const root = origAttachShadow.call(this, init);
+        window.__closedShadowRoots.set(this, root);
+        return root;
       };
     });
 
@@ -428,10 +460,30 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
     // Tap `+` on Card 2, then tap `⏭ Play Next` inside the toast to promote Video 2 ahead of Video 1!
     await page.click('#card-2 .nq-thumb-btn');
     await page.waitForTimeout(150);
-    await page.evaluate(() => {
-      const toastHost = document.getElementById('nextqueue-thumb-toast');
-      toastHost.shadowRoot.querySelector('button').click();
+
+    // Closed Shadow DOM: webpage JS cannot access overlay internals via host.shadowRoot
+    const toastShadowClosed = await page.evaluate(() => {
+      const host = document.getElementById('nextqueue-thumb-toast');
+      return Boolean(host) && host.shadowRoot === null;
     });
+    assert.equal(toastShadowClosed, true, 'Toast overlay uses closed Shadow DOM');
+
+    // Synthetic (untrusted) .click() inside the shadow root must be ignored
+    const itemsBeforeUntrustedToast = getActivePlaylist(state).items.map((i) => i.url);
+    await page.evaluate(() => {
+      const host = document.getElementById('nextqueue-thumb-toast');
+      const root = window.__closedShadowRoots.get(host);
+      root.querySelector('button').click();
+    });
+    await page.waitForTimeout(100);
+    assert.deepEqual(
+      getActivePlaylist(state).items.map((i) => i.url),
+      itemsBeforeUntrustedToast,
+      'Synthetic click on toast Play Next is ignored (isTrusted guard)',
+    );
+
+    // Real trusted tap via Playwright mouse input
+    await clickClosedShadowButton(page, '#nextqueue-thumb-toast', '⏭ Play Next');
     await page.waitForTimeout(150);
     assert.deepEqual(
       getActivePlaylist(state).items.map((i) => i.url),
@@ -451,37 +503,51 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
     );
 
     // 5. One-Tap 2x Toggle + `+` Faster Stepper (up to 4x) + anti-clamping resistance
-    const speedResults = await page.evaluate(async () => {
-      const getPillButtons = () =>
-        Array.from(document.getElementById('nextqueue-floating-pill-host').shadowRoot.querySelectorAll('button'));
+    const pillHost = '#nextqueue-floating-pill-host';
+    const pillShadowClosed = await page.evaluate(() => {
+      const host = document.getElementById('nextqueue-floating-pill-host');
+      return Boolean(host) && host.shadowRoot === null;
+    });
+    assert.equal(pillShadowClosed, true, 'Floating pill uses closed Shadow DOM');
+
+    // Synthetic (untrusted) .click() on the pill must be ignored
+    const rateBeforeUntrusted = await page.evaluate(() => window.__vidState.playbackRate);
+    await page.evaluate(() => {
+      const host = document.getElementById('nextqueue-floating-pill-host');
+      const root = window.__closedShadowRoots.get(host);
+      const btn = Array.from(root.querySelectorAll('button')).find((b) => b.textContent === '2×');
+      btn.click();
+    });
+    const rateAfterUntrusted = await page.evaluate(() => window.__vidState.playbackRate);
+    assert.equal(rateAfterUntrusted, rateBeforeUntrusted, 'Synthetic click on pill is ignored (isTrusted guard)');
+
+    // Real trusted tap on `2×`
+    await clickClosedShadowButton(page, pillHost, '2×');
+    const after2x = await page.evaluate(() => window.__vidState.playbackRate);
+
+    // Tap `+` 5 times: 2.25 -> 2.5 -> 3 -> 3.5 -> 4
+    const stepped = [];
+    for (let i = 0; i < 5; i++) {
+      await clickClosedShadowButton(page, pillHost, '+');
+      stepped.push(await page.evaluate(() => window.__vidState.playbackRate));
+    }
+
+    // Simulate YouTube clamping playbackRate back to 1.0
+    const afterClampResist = await page.evaluate(() => {
       const video = document.getElementById('main-video');
-
-      // Tap `2×`
-      getPillButtons().find((b) => b.textContent === '2×').click();
-      const after2x = video.playbackRate;
-
-      // Tap `+` 5 times: 2.25 -> 2.5 -> 3 -> 3.5 -> 4
-      const stepped = [];
-      for (let i = 0; i < 5; i++) {
-        getPillButtons().find((b) => b.textContent === '+').click();
-        stepped.push(video.playbackRate);
-      }
-
-      // Simulate YouTube clamping playbackRate back to 1.0
       video.playbackRate = 1.0;
       video.dispatchEvent(new Event('ratechange'));
-      const afterClampResist = video.playbackRate;
-
-      // One tap on `4×` resets to 1.0
-      getPillButtons().find((b) => b.textContent === '4×').click();
-      const afterReset = video.playbackRate;
-
-      return { after2x, stepped, afterClampResist, afterReset };
+      return video.playbackRate;
     });
-    assert.equal(speedResults.after2x, 2);
-    assert.deepEqual(speedResults.stepped, [2.25, 2.5, 3, 3.5, 4]);
-    assert.equal(speedResults.afterClampResist, 4, 'Resists YouTube clamping speed > 2x');
-    assert.equal(speedResults.afterReset, 1, 'One tap returns to 1x');
+
+    // One tap on `4×` resets to 1.0
+    await clickClosedShadowButton(page, pillHost, '4×');
+    const afterReset = await page.evaluate(() => window.__vidState.playbackRate);
+
+    assert.equal(after2x, 2);
+    assert.deepEqual(stepped, [2.25, 2.5, 3, 3.5, 4]);
+    assert.equal(afterClampResist, 4, 'Resists YouTube clamping speed > 2x');
+    assert.equal(afterReset, 1, 'One tap returns to 1x');
 
     // 6. YouTube Ad Guard: `.ad-showing` near end must NEVER show Up Next or fire NEXT_TRACK
     const nextCallsBeforeAd = dispatchedMessages.filter((m) => m.type === 'NEXT_TRACK').length;
@@ -512,10 +578,12 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
       window.__vidState.currentTime = 115.5; // 4.5s left
       video.dispatchEvent(new Event('timeupdate'));
       const host = document.getElementById('nextqueue-upnext-countdown');
-      const text = host?.shadowRoot?.textContent || '';
-      return { visible: Boolean(host), text };
+      const root = host ? window.__closedShadowRoots.get(host) : null;
+      const text = root?.textContent || '';
+      return { visible: Boolean(host), shadowClosed: Boolean(host) && host.shadowRoot === null, text };
     });
     assert.equal(countdownCheck.visible, true, 'Up Next countdown appears in final 6 seconds');
+    assert.equal(countdownCheck.shadowClosed, true, 'Up Next countdown uses closed Shadow DOM');
     assert.match(countdownCheck.text, /UP NEXT IN 5s/);
     assert.match(countdownCheck.text, /Second Queued Video/);
 

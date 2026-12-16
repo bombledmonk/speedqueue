@@ -43,6 +43,22 @@ const KNOWN_MEDIA_HOST_PATTERNS = [
   /(^|\.)archive\.org$/i,
 ];
 
+const MAX_URL_LENGTH = 2048;
+const MAX_TITLE_LENGTH = 300;
+const MAX_AUTHOR_LENGTH = 120;
+const MAX_ID_LENGTH = 80;
+const MAX_DURATION_SECONDS = 24 * 60 * 60;
+
+function clampString(value, max) {
+  return typeof value === 'string' ? value.slice(0, max) : '';
+}
+
+function finiteNonNegative(value, fallback = 0, max = MAX_DURATION_SECONDS) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(max, n);
+}
+
 /**
  * Extract a YouTube video ID from standard watch, shorts, live, embed, or youtu.be URLs.
  */
@@ -54,7 +70,9 @@ export function extractYouTubeId(rawUrl) {
       const id = u.pathname.replace(/^\/+/, '').split('/')[0];
       return id && /^[a-zA-Z0-9_-]{6,15}$/.test(id) ? id : null;
     }
-    if (host.endsWith('youtube.com') || host.endsWith('youtube-nocookie.com')) {
+    const isYouTube = host === 'youtube.com' || host.endsWith('.youtube.com');
+    const isNoCookie = host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com');
+    if (isYouTube || isNoCookie) {
       if (u.pathname === '/watch') {
         const v = u.searchParams.get('v');
         return v && /^[a-zA-Z0-9_-]{6,15}$/.test(v) ? v : null;
@@ -194,10 +212,21 @@ export function getDomainLabel(rawUrl) {
 }
 
 /**
- * Get fallback thumbnail URL (e.g., YouTube hqdefault) when none provided.
+ * Get a safe HTTPS thumbnail URL (e.g., YouTube hqdefault) when none provided.
+ * Only https:// images are accepted so queue/import data can never load insecure or
+ * non-HTTP image schemes into extension pages.
  */
 export function resolveThumbnail(thumbnail, rawUrl) {
-  if (thumbnail && /^https?:\/\//i.test(thumbnail)) return thumbnail;
+  if (typeof thumbnail === 'string') {
+    const trimmed = thumbnail.trim();
+    if (trimmed.length <= MAX_URL_LENGTH && /^https:\/\//i.test(trimmed)) {
+      try {
+        if (new URL(trimmed).protocol === 'https:') return trimmed;
+      } catch {
+        // Fall through to generated fallback
+      }
+    }
+  }
   const ytId = extractYouTubeId(rawUrl);
   if (ytId) return `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
   return '';
@@ -243,36 +272,52 @@ export function parseHttpUrl(input) {
 }
 
 /**
- * Create a normalized queue item object.
+ * Create a normalized queue item object. Returns null if the URL is not a valid http(s) URL.
+ * All string fields are length-clamped and thumbnails are restricted to https://.
  */
 export function createQueueItem(input = {}) {
-  const url = normalizePlaybackUrl(input.url || '');
-  const canonicalUrl = canonicalizeUrl(input.url || '');
-  const directType = input.directMediaUrl
-    ? classifyDirectMediaUrl(input.directMediaUrl) || input.mediaType || 'video'
-    : classifyDirectMediaUrl(url);
+  if (!input || typeof input !== 'object') return null;
+  const rawUrl = typeof input.url === 'string' ? input.url.trim().slice(0, MAX_URL_LENGTH) : '';
+  const parsedUrl = parseHttpUrl(rawUrl);
+  if (!parsedUrl) return null;
 
-  const mediaType = input.mediaType || directType || 'page';
-  const directMediaUrl =
-    input.directMediaUrl && /^https?:\/\//i.test(input.directMediaUrl)
-      ? input.directMediaUrl
-      : directType
-        ? url
-        : '';
+  const url = normalizePlaybackUrl(parsedUrl);
+  const canonicalUrl = canonicalizeUrl(parsedUrl);
+
+  const rawDirect = typeof input.directMediaUrl === 'string'
+    ? input.directMediaUrl.trim().slice(0, MAX_URL_LENGTH)
+    : '';
+  const parsedDirect = rawDirect ? parseHttpUrl(rawDirect) : null;
+  const directCandidate = parsedDirect && classifyDirectMediaUrl(parsedDirect) ? parsedDirect : '';
+  const directType = directCandidate ? classifyDirectMediaUrl(directCandidate) : classifyDirectMediaUrl(url);
+
+  const mediaType = ['video', 'audio', 'page'].includes(input.mediaType)
+    ? input.mediaType
+    : directType || 'page';
+
+  const rawId = typeof input.id === 'string' ? input.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, MAX_ID_LENGTH) : '';
+  const id = rawId.length >= 4 ? rawId : `nq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+  const title = cleanMediaTitle(clampString(input.title, MAX_TITLE_LENGTH), url).slice(0, MAX_TITLE_LENGTH);
+  const author = (clampString(input.author, MAX_AUTHOR_LENGTH).trim() || getDomainLabel(url)).slice(0, MAX_AUTHOR_LENGTH);
 
   return {
-    id: input.id || `nq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+    id,
     url,
     canonicalUrl,
-    directMediaUrl,
+    directMediaUrl: directCandidate || (directType ? url : ''),
     mediaType, // 'video' | 'audio' | 'page'
-    title: cleanMediaTitle(input.title, url),
-    author: (input.author || '').trim() || getDomainLabel(url),
+    title,
+    author,
     domain: getDomainLabel(url),
-    thumbnail: resolveThumbnail(input.thumbnail, url),
-    duration: Number.isFinite(input.duration) && input.duration > 0 ? Math.floor(input.duration) : 0,
-    resumeTime: Number.isFinite(input.resumeTime) && input.resumeTime > 0 ? Math.floor(input.resumeTime) : 0,
-    addedAt: input.addedAt || Date.now(),
-    playedAt: input.playedAt || 0,
+    thumbnail: resolveThumbnail(clampString(input.thumbnail, MAX_URL_LENGTH), url),
+    duration: Number.isFinite(input.duration) && input.duration > 0
+      ? Math.floor(finiteNonNegative(input.duration, 0))
+      : 0,
+    resumeTime: Number.isFinite(input.resumeTime) && input.resumeTime > 0
+      ? Math.floor(finiteNonNegative(input.resumeTime, 0))
+      : 0,
+    addedAt: Number.isFinite(input.addedAt) && input.addedAt > 0 ? Math.floor(input.addedAt) : Date.now(),
+    playedAt: Number.isFinite(input.playedAt) && input.playedAt > 0 ? Math.floor(input.playedAt) : 0,
   };
 }

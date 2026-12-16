@@ -13,12 +13,42 @@
 
 (function initNextQueueMediaBridge() {
   if (window.__nextQueueBridgeInit) return;
+  // Never run on XML/SVG/non-HTML documents
+  try {
+    if (document.contentType && !/^(text\/html|application\/xhtml\+xml)$/i.test(document.contentType)) {
+      return;
+    }
+  } catch {
+    // Ignore and continue
+  }
   window.__nextQueueBridgeInit = true;
 
   const CHANNEL = '__nextqueue_bridge_v1__';
   const DIRECT_MEDIA_RE = /\.(mp3|m4a|ogg|oga|opus|wav|flac|aac|weba|mp4|m4v|webm|ogv|mov|mkv)(\?|#|$)/i;
-  const KNOWN_MEDIA_HOST_RE = /(youtube\.com|youtu\.be|vimeo\.com|soundcloud\.com|bandcamp\.com|dailymotion\.com|twitch\.tv|mixcloud\.com|rumble\.com|odysee\.com|tiktok\.com|archive\.org)$/i;
+  const KNOWN_MEDIA_HOST_RE = /(^|\.)(youtube\.com|youtu\.be|vimeo\.com|soundcloud\.com|bandcamp\.com|dailymotion\.com|twitch\.tv|mixcloud\.com|rumble\.com|odysee\.com|tiktok\.com|archive\.org)$/i;
   const FAST_SPEEDS = [2.0, 2.25, 2.5, 3.0, 3.5, 4.0];
+
+  function isHostOrSubdomain(host, domain) {
+    const h = String(host || '').toLowerCase();
+    const d = String(domain || '').toLowerCase();
+    return h === d || (h.length > d.length && h.endsWith(`.${d}`));
+  }
+
+  function isYouTubeHost(host) {
+    return (
+      isHostOrSubdomain(host, 'youtube.com') ||
+      isHostOrSubdomain(host, 'youtube-nocookie.com') ||
+      host === 'youtu.be'
+    );
+  }
+
+  function postToPage(message) {
+    try {
+      window.postMessage(message, location.origin);
+    } catch {
+      // Ignore restricted origins
+    }
+  }
 
   let isPlayerTab = false;
   let currentItem = null;
@@ -82,7 +112,7 @@
         const id = u.pathname.replace(/^\/+/, '').split('/')[0];
         return id && /^[a-zA-Z0-9_-]{6,15}$/.test(id) ? id : null;
       }
-      if (host.endsWith('youtube.com') || host.endsWith('youtube-nocookie.com')) {
+      if (isHostOrSubdomain(host, 'youtube.com') || isHostOrSubdomain(host, 'youtube-nocookie.com')) {
         if (u.pathname === '/watch') {
           const v = u.searchParams.get('v');
           return v && /^[a-zA-Z0-9_-]{6,15}$/.test(v) ? v : null;
@@ -121,11 +151,11 @@
       if (extractYouTubeId(u.toString())) return true;
       if (DIRECT_MEDIA_RE.test(u.pathname)) return true;
       const host = u.hostname.toLowerCase();
-      if (host.endsWith('vimeo.com') && /^\/\d{5,}/.test(u.pathname)) return true;
-      if (host.endsWith('dailymotion.com') && /^\/video\//.test(u.pathname)) return true;
-      if (host.endsWith('twitch.tv') && /^\/videos\/\d+/.test(u.pathname)) return true;
-      if (host.endsWith('rumble.com') && /^\/v[a-z0-9]+/i.test(u.pathname)) return true;
-      if (host.endsWith('soundcloud.com') && u.pathname.split('/').filter(Boolean).length === 2) return true;
+      if (isHostOrSubdomain(host, 'vimeo.com') && /^\/\d{5,}/.test(u.pathname)) return true;
+      if (isHostOrSubdomain(host, 'dailymotion.com') && /^\/video\//.test(u.pathname)) return true;
+      if (isHostOrSubdomain(host, 'twitch.tv') && /^\/videos\/\d+/.test(u.pathname)) return true;
+      if (isHostOrSubdomain(host, 'rumble.com') && /^\/v[a-z0-9]+/i.test(u.pathname)) return true;
+      if (isHostOrSubdomain(host, 'soundcloud.com') && u.pathname.split('/').filter(Boolean).length === 2) return true;
       return false;
     } catch {
       return false;
@@ -249,18 +279,17 @@
   }
 
   function syncPageWorldConfig() {
-    window.postMessage(
-      {
-        channel: CHANNEL,
-        from: 'content',
-        type: 'CONFIG',
-        backgroundPlayFix: Boolean(settings.backgroundPlayFix),
-        isPlayerTab: isPlayerTab || Boolean(nextItem),
-        hasNext: Boolean(nextItem),
-        hasPrev,
-      },
-      '*',
-    );
+    const hasMediaNow = Boolean(primaryMedia || findPrimaryMediaElement());
+    postToPage({
+      channel: CHANNEL,
+      from: 'content',
+      type: 'CONFIG',
+      // Scoped to pages that actually contain media (or the active player tab)
+      backgroundPlayFix: Boolean(settings.backgroundPlayFix && (isPlayerTab || hasMediaNow)),
+      isPlayerTab,
+      hasNext: Boolean(nextItem),
+      hasPrev,
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -282,7 +311,7 @@
 
     if (persist) {
       browser.runtime
-        .sendMessage({ type: 'UPDATE_SETTINGS', patch: { playbackRate: clamped } })
+        .sendMessage({ type: 'SET_PLAYBACK_RATE', rate: clamped })
         .catch(() => {});
     }
     renderFloatingPill();
@@ -339,7 +368,7 @@
     transitionLockUntil = Date.now() + 4500;
     hideUpNextCountdown();
     // Keep background audio wake-lock alive across the transition gap when Android screen is off!
-    window.postMessage({ channel: CHANNEL, from: 'content', type: 'START_KEEPALIVE' }, '*');
+    postToPage({ channel: CHANNEL, from: 'content', type: 'START_KEEPALIVE' });
     browser.runtime
       .sendMessage({
         type: 'NEXT_TRACK',
@@ -356,7 +385,7 @@
     countdownHost.id = 'nextqueue-upnext-countdown';
     countdownHost.style.cssText =
       'position:fixed;left:12px;right:12px;bottom:calc(74px + env(safe-area-inset-bottom, 0px));z-index:2147483647;display:flex;justify-content:center;pointer-events:none;';
-    countdownShadow = countdownHost.attachShadow({ mode: 'open' });
+    countdownShadow = countdownHost.attachShadow({ mode: 'closed' });
     document.documentElement.appendChild(countdownHost);
   }
 
@@ -443,11 +472,13 @@
 
     const top = document.createElement('div');
     top.className = 'top';
-    if (nextItem.thumbnail) {
+    if (nextItem.thumbnail && /^https:\/\//i.test(nextItem.thumbnail)) {
       const img = document.createElement('img');
       img.className = 'thumb';
       img.src = nextItem.thumbnail;
       img.alt = '';
+      img.referrerPolicy = 'no-referrer';
+      img.loading = 'lazy';
       top.appendChild(img);
     }
 
@@ -476,7 +507,8 @@
     const playBtn = document.createElement('button');
     playBtn.className = 'play';
     playBtn.textContent = '⏭ Play Now';
-    playBtn.addEventListener('click', () => {
+    playBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
       if (primaryMedia) primaryMedia.pause();
       triggerAdvanceToQueue(false);
     });
@@ -484,7 +516,8 @@
     const cancelBtn = document.createElement('button');
     cancelBtn.className = 'cancel';
     cancelBtn.textContent = 'Cancel';
-    cancelBtn.addEventListener('click', () => {
+    cancelBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
       countdownCancelledForUrl = location.href;
       hideUpNextCountdown();
     });
@@ -503,7 +536,7 @@
     host.id = 'nextqueue-tap-overlay';
     host.style.cssText =
       'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:rgba(10,10,18,0.62);backdrop-filter:blur(6px);';
-    const shadow = host.attachShadow({ mode: 'open' });
+    const shadow = host.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
     style.textContent = `
       .card {
@@ -532,7 +565,8 @@
     const btn = document.createElement('button');
     btn.className = 'btn';
     btn.textContent = '▶ Play Now';
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
       const target = findPrimaryMediaElement() || mediaEl;
       if (target) {
         target.muted = false;
@@ -582,7 +616,7 @@
   }
 
   function kickPlayInPageWorld() {
-    window.postMessage({ channel: CHANNEL, from: 'content', type: 'KICK_PLAY' }, '*');
+    postToPage({ channel: CHANNEL, from: 'content', type: 'KICK_PLAY' });
   }
 
   function stopAutoplayLoop() {
@@ -664,8 +698,13 @@
       autoplayStartedForUrl = location.href;
       stopAutoplayLoop();
       removeTapToPlayOverlay();
-      window.postMessage({ channel: CHANNEL, from: 'content', type: 'STOP_KEEPALIVE' }, '*');
+      postToPage({ channel: CHANNEL, from: 'content', type: 'STOP_KEEPALIVE' });
       applyMediaPreferences(mediaEl);
+      syncPageWorldConfig();
+      if (!isPlayerTab && remainingCount > 0 && !nextItem) {
+        // Media is now playing on a non-player page: fetch scoped queue context (Up Next)
+        refreshTabContext();
+      }
       reportProgressNow();
       renderFloatingPill();
     };
@@ -747,6 +786,7 @@
     };
 
     applyMediaPreferences(mediaEl);
+    syncPageWorldConfig();
     if (isPlayerTab && Date.now() < autoplayDeadline) attemptAutoplay(mediaEl);
     renderFloatingPill();
   }
@@ -888,7 +928,7 @@
       thumbToastHost.id = 'nextqueue-thumb-toast';
       thumbToastHost.style.cssText =
         'position:fixed;left:12px;right:12px;bottom:calc(72px + env(safe-area-inset-bottom, 0px));z-index:2147483647;display:flex;justify-content:center;pointer-events:none;';
-      thumbToastShadow = thumbToastHost.attachShadow({ mode: 'open' });
+      thumbToastShadow = thumbToastHost.attachShadow({ mode: 'closed' });
       document.documentElement.appendChild(thumbToastHost);
     }
 
@@ -923,7 +963,8 @@
     if (itemForPlayNext) {
       const btn = document.createElement('button');
       btn.textContent = '⏭ Play Next';
-      btn.addEventListener('click', async () => {
+      btn.addEventListener('click', async (e) => {
+        if (!e.isTrusted) return;
         const res = await browser.runtime
           .sendMessage({ type: 'PLAY_NEXT', item: itemForPlayNext })
           .catch(() => null);
@@ -947,7 +988,13 @@
   }
 
   function extractCardMetadata(anchor, container) {
-    const url = new URL(anchor.getAttribute('href'), location.href).toString();
+    let url;
+    try {
+      url = new URL(anchor.getAttribute('href'), location.href).toString();
+    } catch {
+      return null;
+    }
+    if (!/^https?:\/\//i.test(url)) return null;
     const ytId = extractYouTubeId(url);
     const card =
       anchor.closest(
@@ -1070,6 +1117,7 @@
         if (!liveHref) return;
         const liveCanonical = canonicalizeLocalUrl(liveHref);
         const meta = extractCardMetadata(anchor, container);
+        if (!meta) return;
         const type = mode === 'next' ? 'PLAY_NEXT' : 'ADD_TO_QUEUE';
         const res = await browser.runtime.sendMessage({ type, item: meta }).catch(() => null);
         if (res?.ok) {
@@ -1086,6 +1134,7 @@
       };
 
       btn.addEventListener('pointerdown', (e) => {
+        if (!e.isTrusted) return;
         e.stopPropagation();
         triggeredHold = false;
         holdTimer = setTimeout(() => {
@@ -1106,6 +1155,7 @@
       btn.addEventListener('pointerleave', cancelHold);
 
       btn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
         e.preventDefault();
         e.stopPropagation();
         cancelHold();
@@ -1150,7 +1200,7 @@
     pillHost.id = 'nextqueue-floating-pill-host';
     pillHost.style.cssText =
       'position:fixed;right:10px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));z-index:2147483646;pointer-events:auto;';
-    pillShadow = pillHost.attachShadow({ mode: 'open' });
+    pillShadow = pillHost.attachShadow({ mode: 'closed' });
     document.documentElement.appendChild(pillHost);
   }
 
@@ -1213,7 +1263,8 @@
         badgeEl.textContent = String(remainingCount);
         btn.appendChild(badgeEl);
       }
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
         pillCollapsed = false;
         renderFloatingPill();
       });
@@ -1297,7 +1348,10 @@
         badgeEl.textContent = String(remainingCount);
         b.appendChild(badgeEl);
       }
-      b.addEventListener('click', onClick);
+      b.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        onClick(e);
+      });
       return b;
     };
 
@@ -1376,9 +1430,11 @@
   // -------------------------------------------------------------------------
   async function refreshTabContext() {
     try {
+      const hasMedia = Boolean(findPrimaryMediaElement());
       const res = await browser.runtime.sendMessage({
         type: 'GET_TAB_CONTEXT',
         url: location.href,
+        hasMedia,
       });
       if (!res || !res.ok) return;
       isPlayerTab = Boolean(res.isPlayerTab);
@@ -1422,15 +1478,18 @@
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
+    if (event.origin !== location.origin) return;
     const data = event.data;
     if (!data || data.channel !== CHANNEL || data.from !== 'page') return;
     if (data.type === 'MEDIA_SESSION_ACTION') {
+      // Only the active player tab may relay media-session next/prev actions.
+      if (!isPlayerTab) return;
       if (data.action === 'next') {
         triggerAdvanceToQueue(false);
       } else if (data.action === 'prev') {
         browser.runtime.sendMessage({ type: 'PREV_TRACK' }).catch(() => {});
       }
-    } else if (data.type === 'SPA_NAVIGATE_RESULT' && data.requestId) {
+    } else if (data.type === 'SPA_NAVIGATE_RESULT' && typeof data.requestId === 'string') {
       const resolver = pendingSpaRequests.get(data.requestId);
       if (resolver) {
         pendingSpaRequests.delete(data.requestId);
@@ -1439,14 +1498,19 @@
     }
   });
 
-  browser.runtime.onMessage.addListener((message) => {
+  browser.runtime.onMessage.addListener((message, sender) => {
     if (!message || typeof message.type !== 'string') return undefined;
+    const expectedId = browser.runtime.id;
+    if (sender && expectedId && sender.id && sender.id !== expectedId) return undefined;
 
     if (message.type === 'NEXTQUEUE_EXTRACT_MEDIA') {
       return Promise.resolve({ ok: true, media: extractPageMediaMetadata() });
     }
 
     if (message.type === 'NEXTQUEUE_SPA_NAVIGATE_YT') {
+      if (typeof message.videoId !== 'string' || !/^[a-zA-Z0-9_-]{6,15}$/.test(message.videoId)) {
+        return Promise.resolve({ ok: false, handled: false });
+      }
       isPlayerTab = true;
       currentItem = message.item || currentItem;
       if (message.settings) {
@@ -1479,16 +1543,13 @@
           resolve({ ok: true, handled });
         });
 
-        window.postMessage(
-          {
-            channel: CHANNEL,
-            from: 'content',
-            type: 'SPA_NAVIGATE_YT',
-            videoId: message.videoId,
-            requestId,
-          },
-          '*',
-        );
+        postToPage({
+          channel: CHANNEL,
+          from: 'content',
+          type: 'SPA_NAVIGATE_YT',
+          videoId: message.videoId,
+          requestId,
+        });
       });
     }
 
@@ -1517,11 +1578,22 @@
 
     if (message.type === 'NEXTQUEUE_TAB_SYNC') {
       isPlayerTab = Boolean(message.isPlayerTab);
-      currentItem = message.currentItem || null;
-      nextItem = message.nextItem || null;
+      // Only update queue context when the background explicitly included it for this tab
+      if (Object.prototype.hasOwnProperty.call(message, 'currentItem')) {
+        currentItem = message.currentItem || null;
+      }
+      if (Object.prototype.hasOwnProperty.call(message, 'nextItem')) {
+        nextItem = message.nextItem || null;
+      }
+      if (Object.prototype.hasOwnProperty.call(message, 'hasNext')) {
+        hasNext = Boolean(message.hasNext);
+      }
       remainingCount = Number(message.remainingCount) || 0;
-      hasNext = Boolean(message.hasNext);
       hasPrev = Boolean(message.hasPrev);
+      if (remainingCount === 0) {
+        nextItem = null;
+        hasNext = false;
+      }
       if (Array.isArray(message.queuedCanonicalUrls)) {
         queuedCanonicalUrls = new Set(message.queuedCanonicalUrls);
       }
@@ -1532,9 +1604,14 @@
           if (primaryMedia) applyMediaPreferences(primaryMedia);
         }
       }
+      const syncHasQueueContext = Object.prototype.hasOwnProperty.call(message, 'nextItem');
       syncPageWorldConfig();
       renderFloatingPill();
       scheduleThumbnailScan();
+      if (!syncHasQueueContext && !isPlayerTab && remainingCount > 0 && findPrimaryMediaElement()) {
+        // Non-known-site page with real media: fetch its scoped Up Next context
+        refreshTabContext();
+      }
       return Promise.resolve({ ok: true });
     }
 

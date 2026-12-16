@@ -6,7 +6,7 @@ Everything you need to submit **SpeedQueue** publicly at https://addons.mozilla.
 
 ## 1. Upload Package
 Run `npm run build` and upload:
-- `dist/speedqueue_play_next_queue_speed_control-1.0.0.zip`
+- `dist/speedqueue_play_next_queue_speed_control-1.0.1.zip`
 
 **Source code question ("Do you need to submit source code?"):** Select **No** — all files inside `extension/` are plain, unminified JavaScript, HTML, and CSS with no bundler or code generator.
 
@@ -51,16 +51,26 @@ Run `npm run build` and upload:
 
 ## 4. Privacy Policy (Copy & Paste)
 
-> SpeedQueue does not collect, store, transmit, or sell any user data. All queues, playlists, history, and preferences are stored strictly locally on your device via `browser.storage.local`. There are zero analytics, zero telemetry, and zero external servers. Full privacy policy and source code: https://github.com/bombledmonk/speedqueue/blob/main/PRIVACY.md
+> SpeedQueue does not collect, store, transmit, or sell any user data to the developer or any analytics/tracking service. All queues, playlists, history, and preferences are stored strictly locally on your device via `browser.storage.local`. There are zero analytics, zero telemetry, and no developer-operated servers. Thumbnail images and direct media streams for items you queue are loaded directly by your browser from the original sites you queued them from (for example, YouTube's `i.ytimg.com`); thumbnails use `referrerPolicy="no-referrer"`. Full privacy policy and source code: https://github.com/bombledmonk/speedqueue/blob/main/PRIVACY.md
 
 ---
 
 ## 5. Notes for Reviewers (Optional but Recommended)
 
-> - All source files are plain, unminified ES modules and standard scripts with no build step or bundler.
-> - All UI DOM updates use `document.createElement` / `textContent` (no dynamic `innerHTML` interpolation).
-> - `src/content/page-world.js` runs in `world: "MAIN"` strictly to: (1) prevent media sites from pausing playback on visibility changes when Background Play Fix is enabled, (2) wire `navigator.mediaSession` `nexttrack`/`previoustrack` to the user's queue when the tab is the active player tab, and (3) perform same-origin YouTube SPA navigation (`yt-navigate` / `movie_player.loadVideoById`) so transitions keep active audio playback alive on mobile.
-> - Full source and automated tests (unit + Playwright E2E) are public at https://github.com/bombledmonk/speedqueue.
+> - **Build:** All source files are plain, unminified ES modules and standard scripts with no build step, bundler, minifier, or generated code.
+> - **Permissions justification:**
+>   - `storage` — persist the queue, playlists, history, and settings locally on-device.
+>   - `tabs` — locate/adopt/navigate the user's active player tab and sync queue state to open tabs (using `tabs.query`/`tabs.sendMessage`/`tabs.create`/`tabs.update`).
+>   - `alarms` — schedule the optional Sleep Timer.
+>   - Host permissions (`http://*/*`, `https://*/*`) — detect `<video>`/`<audio>` elements, inject the opt-outable thumbnail `+` buttons, floating speed pill, and Up Next overlay, apply the user's chosen playback speed, enable Background Play Fix on media pages, and perform same-origin YouTube SPA transitions.
+>   - No `scripting` permission and no `web_accessible_resources` are requested.
+> - **DOM safety:** All UI updates use `document.createElement` / `textContent` only (no dynamic `innerHTML`, `eval`, `new Function`, or remote code). Extension overlays use **closed Shadow DOM** and all button handlers require `event.isTrusted`, so page scripts cannot synthesize clicks. `window.postMessage` bridges use `location.origin` (never `*`).
+> - **`src/content/page-world.js` (`world: "MAIN"`, `document_start`):** Runs at `document_start` so it can install passive wrappers before page scripts run, but **Background Play Fix is off by default** and only activates after a `CONFIG` message from our isolated content script when the page actually contains a `<video>`/`<audio>` element or is the active player tab, and only while the user's Background Play Fix setting is enabled. On media pages it prevents visibility/freeze events from pausing playback. It also (1) overrides `navigator.mediaSession` `nexttrack`/`previoustrack` **only when the tab is the active player tab** (to route lock-screen/Bluetooth controls to the user's queue), and (2) performs same-origin YouTube SPA navigation (`yt-navigate` / `movie_player.loadVideoById`) so mobile audio playback survives track transitions. It does not read or transmit page content, credentials, or form data.
+> - **Silent audio keep-alive:** During a queued-video transition on media sites, a near-silent `AudioContext` oscillator (gain `0.00001`, max 12 seconds, stopped on `play`) is used briefly to keep Android's audio focus/wake-lock alive between tracks when the screen is off.
+> - **Message routing / privilege separation:** `background.js` only accepts privileged UI/admin messages (`GET_STATE`, `UPDATE_SETTINGS`, `IMPORT_STATE`, `CLEAR_QUEUE`, playlist CRUD, player controls, etc.) from extension pages (`moz-extension://` origin). Content scripts have a narrow allowlist (`GET_TAB_CONTEXT`, `ADD_TO_QUEUE`, `PLAY_NEXT`, `NEXT_TRACK`, `PREV_TRACK`, `REPORT_PROGRESS`, `SET_PLAYBACK_RATE`, `OPEN_FULL_PLAYER`). Queued-URL checkmarks and Up Next metadata are scoped to the tab's own site/origin; content scripts cannot hijack an active player tab.
+> - **Data validation:** Imported backups and stored state are sanitized: only `http(s)` URLs are accepted, thumbnails must be `https://` and render with `referrerPolicy="no-referrer"` + `loading="lazy"`, settings are allowlisted/type-checked, playlist/item/history counts and string lengths are capped, and disabled-domain entries are validated.
+> - **Storage migration:** A legacy key `nextqueue_state_v1` (from the pre-release working name) is read once as a fallback when `speedqueue_state_v1` is absent; no data leaves the device.
+> - Full source and automated tests (unit, background security, and Playwright mobile E2E) are public at https://github.com/bombledmonk/speedqueue.
 
 ---
 

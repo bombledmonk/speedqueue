@@ -199,3 +199,54 @@ test('updateSettings supports playback speed up to 4.0x and new 1B/2A defaults',
   updateSettings(state, { playbackRate: 5.0 });
   assert.equal(state.settings.playbackRate, 4.0);
 });
+
+test('updateSettings rejects unknown keys and wrong-typed values', () => {
+  const state = createInitialState();
+  updateSettings(state, { injected: 'evil', autoAdvance: 'yes', showFloatingPill: false, playbackRate: 'abc' });
+  assert.equal('injected' in state.settings, false);
+  assert.equal(state.settings.autoAdvance, true);
+  assert.equal(state.settings.showFloatingPill, false);
+  assert.equal(state.settings.playbackRate, 1.0);
+});
+
+test('invalid URLs are rejected without mutating the queue', () => {
+  const state = createInitialState();
+  const addRes = addToQueue(state, { url: 'javascript:alert(1)', title: 'Bad' });
+  assert.equal(addRes.item, null);
+  assert.equal(addRes.invalid, true);
+  assert.equal(getActivePlaylist(state).items.length, 0);
+
+  const nextRes = playNext(state, { url: 'file:///etc/passwd' });
+  assert.equal(nextRes.item, null);
+  assert.equal(getActivePlaylist(state).items.length, 0);
+
+  const nowRes = playNow(state, { url: 'data:text/html,evil' });
+  assert.equal(nowRes.item, null);
+  assert.equal(getActivePlaylist(state).items.length, 0);
+});
+
+test('hydrateState drops unsafe items/history and sanitizes settings', () => {
+  const hydrated = hydrateState({
+    playlists: [
+      {
+        id: 'up_next',
+        name: 'X'.repeat(500),
+        items: [
+          { url: 'javascript:alert(1)' },
+          { url: 'https://example.com/ok.mp4', title: 'OK', thumbnail: 'http://insecure.example/x.jpg' },
+        ],
+      },
+    ],
+    history: [{ url: 'javascript:alert(1)' }, { url: 'https://example.com/h', title: 'H' }],
+    settings: { shadow: 'evil', autoAdvance: 'yes', playbackRate: 99, disabledDomains: ['<bad>', 'Good.Example'] },
+  });
+  const pl = getActivePlaylist(hydrated);
+  assert.equal(pl.name.length, 60);
+  assert.equal(pl.items.length, 1);
+  assert.equal(pl.items[0].thumbnail, '');
+  assert.equal(hydrated.history.length, 1);
+  assert.equal('shadow' in hydrated.settings, false);
+  assert.equal(hydrated.settings.autoAdvance, true);
+  assert.equal(hydrated.settings.playbackRate, 4);
+  assert.deepEqual(hydrated.settings.disabledDomains, ['good.example']);
+});

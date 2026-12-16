@@ -35,8 +35,9 @@ Queue videos, music, and podcasts from **any website** (YouTube, Vimeo, SoundClo
 - **Built-In Direct Media Player, Multiple Playlists, Resume & Sleep Timer**
   - Direct `.mp3`, `.mp4`, `.m4a`, `.webm`, `.ogg`, `.wav` links play in SpeedQueue's clean built-in HTML5 player with ±15s skip, PiP, artwork, and lock-screen controls.
   - Create custom playlists, save resume positions on long tracks (>2 min), set a Sleep Timer (*End of track* or 15–60 min), and export/import JSON backups.
-- **Zero Tracking**
-  - 100% local storage. No analytics, no telemetry, no external servers. See [PRIVACY.md](PRIVACY.md).
+- **Zero Tracking & Hardened Privacy**
+  - 100% local storage. No analytics, no telemetry, no developer-operated servers. Thumbnails and direct media load directly from the sites you queued (thumbnails use `referrerPolicy="no-referrer"`). See [PRIVACY.md](PRIVACY.md).
+  - Closed Shadow DOM overlays with `isTrusted`-only controls, origin-scoped `postMessage`, per-site queue scoping, sender-gated background messages, and strict URL/import sanitization.
 
 ---
 
@@ -73,8 +74,17 @@ scripts/
 tests/
 ├── media-utils.test.js           # URL & metadata unit tests
 ├── queue-store.test.js           # Queue/playlist/repeat/sleep state machine unit tests
+├── background-security.test.js   # Message privilege separation, probing & import hardening tests
 └── e2e.test.js                   # Playwright mobile-viewport E2E browser test suite
 ```
+
+### Security Model (Summary)
+
+- **Privilege separation:** `background.js` accepts UI/admin messages only from extension pages (`moz-extension://`); content scripts get a narrow allowlist (`GET_TAB_CONTEXT`, `ADD_TO_QUEUE`, `PLAY_NEXT`, `NEXT_TRACK`, `PREV_TRACK`, `REPORT_PROGRESS`, `SET_PLAYBACK_RATE`, `OPEN_FULL_PLAYER`). Content scripts cannot adopt/hijack an active player tab.
+- **Scoped tab sync:** queued-URL checkmarks are filtered to the current tab's site; Up Next/current metadata is only sent to the active player tab or pages that actually have media.
+- **Overlay hardening:** all extension overlays use closed Shadow DOM, button handlers require `event.isTrusted`, and `postMessage` uses `location.origin`.
+- **Scoped MAIN-world behavior:** `page-world.js` only enables the Background Play visibility override after the isolated content script confirms the page has real media (or is the active player tab); it is off on banking/SSO/non-media pages.
+- **Input sanitization:** only `http(s)` URLs are stored; thumbnails must be `https://`; settings/imports are allowlisted, type-checked, and size-capped; legacy storage is migrated safely.
 
 ---
 

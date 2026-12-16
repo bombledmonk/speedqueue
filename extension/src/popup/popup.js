@@ -87,8 +87,17 @@ function sendMsg(payload) {
   return browser.runtime.sendMessage(payload);
 }
 
+function isSafeImageSrc(src) {
+  if (typeof src !== 'string' || !src) return false;
+  if (src.startsWith('../../icons/')) return true;
+  return /^https:\/\//i.test(src);
+}
+
 function setImgSafe(imgEl, src) {
-  imgEl.src = src || FALLBACK_THUMB;
+  imgEl.referrerPolicy = 'no-referrer';
+  imgEl.loading = 'lazy';
+  imgEl.decoding = 'async';
+  imgEl.src = isSafeImageSrc(src) ? src : FALLBACK_THUMB;
   imgEl.onerror = () => {
     imgEl.onerror = null;
     imgEl.src = FALLBACK_THUMB;
@@ -118,7 +127,13 @@ function renderActiveTabCard() {
   setImgSafe(el.pageThumb, activeTabMedia.thumbnail);
   el.pageTitle.textContent = activeTabMedia.title || activeTabMedia.url;
   const dur = activeTabMedia.duration ? ` • ${formatDuration(activeTabMedia.duration)}` : '';
-  el.pageDomain.textContent = `${activeTabMedia.author || new URL(activeTabMedia.url).hostname}${dur}`;
+  let hostname = '';
+  try {
+    hostname = new URL(activeTabMedia.url).hostname;
+  } catch {
+    hostname = activeTabMedia.url;
+  }
+  el.pageDomain.textContent = `${activeTabMedia.author || hostname}${dur}`;
 }
 
 function renderNowPlaying(state) {
@@ -650,6 +665,11 @@ el.btnExportJson.addEventListener('click', () => {
 el.inputImportJson.addEventListener('change', async () => {
   const file = el.inputImportJson.files?.[0];
   if (!file) return;
+  if (file.size > 2 * 1024 * 1024) {
+    showToast('Backup file too large (max 2 MB)');
+    el.inputImportJson.value = '';
+    return;
+  }
   try {
     const text = await file.text();
     const data = JSON.parse(text);
@@ -670,6 +690,15 @@ el.inputImportJson.addEventListener('change', async () => {
 browser.runtime.onMessage.addListener((message) => {
   if (message?.type === 'NEXTQUEUE_STATE_UPDATED' && message.state) {
     renderAll(message.state);
+  } else if (message?.type === 'NEXTQUEUE_PROGRESS_UPDATED' && currentState && message.playback) {
+    // Lightweight progress tick: only refresh the Now Playing region (no list/image teardown)
+    currentState.playback = { ...currentState.playback, ...message.playback };
+    const cur = getCurrentItem(currentState);
+    if (cur && message.currentItemId === currentState.currentItemId) {
+      if (Number.isFinite(message.duration)) cur.duration = message.duration;
+      if (Number.isFinite(message.resumeTime)) cur.resumeTime = message.resumeTime;
+    }
+    renderNowPlaying(currentState);
   }
 });
 

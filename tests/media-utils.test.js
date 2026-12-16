@@ -81,3 +81,38 @@ test('createQueueItem normalizes direct audio item cleanly', () => {
   assert.equal(item.title, 'episode 42');
   assert.ok(item.id.startsWith('nq_'));
 });
+
+test('host checks reject look-alike domains (evilyoutube.com, evilvimeo.com)', () => {
+  assert.equal(extractYouTubeId('https://evilyoutube.com/watch?v=dQw4w9WgXcQ'), null);
+  assert.equal(extractYouTubeId('https://notyoutube-nocookie.com/watch?v=dQw4w9WgXcQ'), null);
+  assert.equal(extractYouTubeId('https://www.youtube.com.evil.example/watch?v=dQw4w9WgXcQ'), null);
+  assert.equal(extractYouTubeId('https://music.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(isKnownMediaUrl('https://evilvimeo.com/12345'), false);
+});
+
+test('createQueueItem rejects non-http(s) URLs and clamps oversized fields', () => {
+  assert.equal(createQueueItem({ url: 'javascript:alert(1)' }), null);
+  assert.equal(createQueueItem({ url: 'file:///etc/passwd' }), null);
+  assert.equal(createQueueItem({ url: 'data:text/html,<script>alert(1)</script>' }), null);
+  assert.equal(createQueueItem({ url: 'not a url' }), null);
+
+  const item = createQueueItem({
+    url: 'https://example.com/video.mp4',
+    title: 'T'.repeat(2000),
+    author: 'A'.repeat(2000),
+    thumbnail: 'http://insecure.example/thumb.jpg',
+    duration: 1e12,
+  });
+  assert.ok(item);
+  assert.equal(item.title.length, 300);
+  assert.equal(item.author.length, 120);
+  assert.equal(item.thumbnail, '', 'Non-https thumbnail is rejected');
+  assert.ok(item.duration <= 24 * 60 * 60);
+});
+
+test('resolveThumbnail only accepts https URLs', () => {
+  assert.equal(resolveThumbnail('http://example.com/t.jpg', 'https://example.com/v'), '');
+  assert.equal(resolveThumbnail('data:image/png;base64,abc', 'https://example.com/v'), '');
+  assert.equal(resolveThumbnail('javascript:alert(1)', 'https://example.com/v'), '');
+  assert.equal(resolveThumbnail('https://example.com/t.jpg', 'https://example.com/v'), 'https://example.com/t.jpg');
+});

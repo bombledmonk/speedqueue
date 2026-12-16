@@ -11,6 +11,25 @@ export const DEFAULT_PLAYLIST_ID = 'up_next';
 export const STORAGE_KEY = 'speedqueue_state_v1';
 export const LEGACY_STORAGE_KEY = 'nextqueue_state_v1';
 export const MAX_HISTORY_ITEMS = 60;
+export const MAX_PLAYLISTS = 25;
+export const MAX_ITEMS_PER_PLAYLIST = 500;
+
+const MAX_NAME_LENGTH = 60;
+const MAX_PLAYLIST_ID_LENGTH = 64;
+const MAX_DISABLED_DOMAINS = 200;
+const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
+const BOOLEAN_SETTINGS = Object.freeze([
+  'backgroundPlayFix',
+  'autoAdvance',
+  'showFloatingPill',
+  'showThumbnailButtons',
+  'upNextCountdown',
+  'autoRemovePlayed',
+  'preferNativePlayerForDirectMedia',
+  'resumePosition',
+  'hijackGuard',
+]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
   backgroundPlayFix: true,
@@ -58,20 +77,96 @@ export function createInitialState() {
   };
 }
 
+function sanitizeDomainList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const value of list) {
+    if (typeof value !== 'string') continue;
+    const domain = value.toLowerCase().trim().slice(0, 253);
+    if (!domain || !DOMAIN_RE.test(domain)) continue;
+    if (!out.includes(domain)) out.push(domain);
+    if (out.length >= MAX_DISABLED_DOMAINS) break;
+  }
+  return out;
+}
+
+function sanitizeSettings(baseSettings, patch) {
+  const base = baseSettings && typeof baseSettings === 'object' ? baseSettings : DEFAULT_SETTINGS;
+  const next = {
+    ...DEFAULT_SETTINGS,
+    disabledDomains: sanitizeDomainList(base.disabledDomains),
+  };
+  for (const key of BOOLEAN_SETTINGS) {
+    if (typeof base[key] === 'boolean') next[key] = base[key];
+  }
+  if (Number.isFinite(Number(base.playbackRate))) {
+    next.playbackRate = Math.round(Math.min(4, Math.max(0.5, Number(base.playbackRate))) * 100) / 100;
+  }
+
+  if (!patch || typeof patch !== 'object') return next;
+  for (const key of BOOLEAN_SETTINGS) {
+    if (typeof patch[key] === 'boolean') next[key] = patch[key];
+  }
+  if (patch.playbackRate !== undefined) {
+    const rate = Number(patch.playbackRate);
+    if (Number.isFinite(rate)) {
+      next.playbackRate = Math.round(Math.min(4, Math.max(0.5, rate)) * 100) / 100;
+    }
+  }
+  if (Array.isArray(patch.disabledDomains)) {
+    next.disabledDomains = sanitizeDomainList(patch.disabledDomains);
+  }
+  return next;
+}
+
+function toNonNegativeNumber(value, fallback = 0, max = Number.MAX_SAFE_INTEGER) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(max, n);
+}
+
+function sanitizePlaylistId(rawId, seenIds) {
+  let id = typeof rawId === 'string' ? rawId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, MAX_PLAYLIST_ID_LENGTH) : '';
+  if (!id || seenIds.has(id)) {
+    id = `pl_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  while (seenIds.has(id)) {
+    id = `pl_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  seenIds.add(id);
+  return id;
+}
+
 export function hydrateState(raw) {
   const base = createInitialState();
   if (!raw || typeof raw !== 'object') return base;
 
-  const playlists =
-    Array.isArray(raw.playlists) && raw.playlists.length > 0
-      ? raw.playlists.map((pl) => ({
-          id: String(pl.id || `pl_${Math.random().toString(36).slice(2, 8)}`),
-          name: String(pl.name || 'Untitled Playlist').trim() || 'Untitled Playlist',
-          createdAt: Number(pl.createdAt) || Date.now(),
-          items: Array.isArray(pl.items) ? pl.items.map((it) => createQueueItem(it)) : [],
-        }))
-      : base.playlists;
+  const seenIds = new Set();
+  const rawPlaylists = Array.isArray(raw.playlists) ? raw.playlists.slice(0, MAX_PLAYLISTS) : [];
+  const playlists = [];
+  for (const rawPl of rawPlaylists) {
+    if (!rawPl || typeof rawPl !== 'object') continue;
+    const id = sanitizePlaylistId(rawPl.id, seenIds);
+    const name =
+      (typeof rawPl.name === 'string' ? rawPl.name.trim().slice(0, MAX_NAME_LENGTH) : '') ||
+      'Untitled Playlist';
+    const items = [];
+    const rawItems = Array.isArray(rawPl.items) ? rawPl.items.slice(0, MAX_ITEMS_PER_PLAYLIST) : [];
+    for (const rawItem of rawItems) {
+      const item = createQueueItem(rawItem);
+      if (item) items.push(item);
+    }
+    playlists.push({
+      id,
+      name,
+      createdAt: toNonNegativeNumber(rawPl.createdAt, Date.now(), 8.64e15) || Date.now(),
+      items,
+    });
+  }
 
+  if (playlists.length === 0) {
+    playlists.push(...base.playlists);
+  }
   if (!playlists.some((pl) => pl.id === DEFAULT_PLAYLIST_ID)) {
     playlists.unshift(base.playlists[0]);
   }
@@ -93,6 +188,18 @@ export function hydrateState(raw) {
 
   const currentItemId = currentIndex >= 0 && activePl.items[currentIndex] ? activePl.items[currentIndex].id : null;
 
+  const history = [];
+  const rawHistory = Array.isArray(raw.history) ? raw.history.slice(0, MAX_HISTORY_ITEMS) : [];
+  for (const entry of rawHistory) {
+    const item = createQueueItem(entry);
+    if (!item) continue;
+    item.playedAt = toNonNegativeNumber(entry?.playedAt, item.playedAt || Date.now(), 8.64e15) || Date.now();
+    history.push(item);
+    if (history.length >= MAX_HISTORY_ITEMS) break;
+  }
+
+  const playerTabId = Number.isInteger(raw.playerTabId) && raw.playerTabId >= 0 ? raw.playerTabId : null;
+
   return {
     version: STATE_VERSION,
     activePlaylistId,
@@ -101,27 +208,21 @@ export function hydrateState(raw) {
     currentItemId,
     repeatMode: ['off', 'all', 'one'].includes(raw.repeatMode) ? raw.repeatMode : 'off',
     shuffle: Boolean(raw.shuffle),
-    playerTabId: Number.isInteger(raw.playerTabId) ? raw.playerTabId : null,
+    playerTabId,
     playback: {
       isPlaying: Boolean(raw.playback?.isPlaying),
-      currentTime: Number(raw.playback?.currentTime) || 0,
-      duration: Number(raw.playback?.duration) || 0,
-      updatedAt: Number(raw.playback?.updatedAt) || 0,
+      currentTime: toNonNegativeNumber(raw.playback?.currentTime, 0, 24 * 60 * 60),
+      duration: toNonNegativeNumber(raw.playback?.duration, 0, 24 * 60 * 60),
+      updatedAt: toNonNegativeNumber(raw.playback?.updatedAt, 0, 8.64e15),
     },
     sleepTimer: {
       mode: ['off', 'end_of_track', 'duration'].includes(raw.sleepTimer?.mode)
         ? raw.sleepTimer.mode
         : 'off',
-      endsAt: Number(raw.sleepTimer?.endsAt) || 0,
+      endsAt: toNonNegativeNumber(raw.sleepTimer?.endsAt, 0, 8.64e15),
     },
-    history: Array.isArray(raw.history) ? raw.history.slice(0, MAX_HISTORY_ITEMS) : [],
-    settings: {
-      ...DEFAULT_SETTINGS,
-      ...(raw.settings && typeof raw.settings === 'object' ? raw.settings : {}),
-      disabledDomains: Array.isArray(raw.settings?.disabledDomains)
-        ? [...new Set(raw.settings.disabledDomains.map((d) => String(d).toLowerCase()))]
-        : [],
-    },
+    history,
+    settings: sanitizeSettings(DEFAULT_SETTINGS, raw.settings),
   };
 }
 
@@ -187,6 +288,11 @@ export function addToQueue(state, rawItem, { playlistId = null } = {}) {
   const targetId = playlistId || state.activePlaylistId;
   const pl = state.playlists.find((p) => p.id === targetId) || getActivePlaylist(state);
   const item = createQueueItem(rawItem);
+  if (!item) return { item: null, index: -1, deduplicated: false, invalid: true };
+  if (pl.items.length >= MAX_ITEMS_PER_PLAYLIST) {
+    const existingOverflow = pl.items.findIndex((it) => it.canonicalUrl === item.canonicalUrl);
+    if (existingOverflow === -1) return { item: null, index: -1, deduplicated: false, full: true };
+  }
   const existingIdx = pl.items.findIndex((it) => it.canonicalUrl === item.canonicalUrl);
 
   if (existingIdx !== -1) {
@@ -213,8 +319,12 @@ export function addToQueue(state, rawItem, { playlistId = null } = {}) {
 export function playNext(state, rawItem) {
   const pl = getActivePlaylist(state);
   const item = createQueueItem(rawItem);
+  if (!item) return { item: null, index: -1, alreadyCurrent: false, invalid: true };
   const currentId = state.currentItemId;
   const existingIdx = pl.items.findIndex((it) => it.canonicalUrl === item.canonicalUrl);
+  if (existingIdx === -1 && pl.items.length >= MAX_ITEMS_PER_PLAYLIST) {
+    return { item: null, index: -1, alreadyCurrent: false, full: true };
+  }
 
   // If it's already the currently playing item, just refresh metadata.
   if (existingIdx !== -1 && existingIdx === state.currentIndex) {
@@ -252,7 +362,11 @@ export function playNext(state, rawItem) {
 export function playNow(state, rawItem) {
   const pl = getActivePlaylist(state);
   const item = createQueueItem(rawItem);
+  if (!item) return { item: null, index: -1, invalid: true };
   const existingIdx = pl.items.findIndex((it) => it.canonicalUrl === item.canonicalUrl);
+  if (existingIdx === -1 && pl.items.length >= MAX_ITEMS_PER_PLAYLIST) {
+    return { item: null, index: -1, full: true };
+  }
 
   let targetIdx;
   if (existingIdx !== -1) {
@@ -526,14 +640,15 @@ export function clearQueue(state) {
 /**
  * Update progress & metadata for the currently playing item.
  */
-export function updatePlaybackProgress(state, { currentTime, duration, isPlaying, title, author, thumbnail }) {
+export function updatePlaybackProgress(state, { currentTime, duration, isPlaying, title, author, thumbnail } = {}) {
   const current = getCurrentItem(state);
   if (Number.isFinite(currentTime) && currentTime >= 0) {
-    state.playback.currentTime = currentTime;
+    state.playback.currentTime = toNonNegativeNumber(currentTime, 0, 24 * 60 * 60);
   }
   if (Number.isFinite(duration) && duration > 0) {
-    state.playback.duration = duration;
-    if (current) current.duration = Math.floor(duration);
+    const safeDuration = toNonNegativeNumber(duration, 0, 24 * 60 * 60);
+    state.playback.duration = safeDuration;
+    if (current) current.duration = Math.floor(safeDuration);
   }
   if (typeof isPlaying === 'boolean') {
     state.playback.isPlaying = isPlaying;
@@ -541,9 +656,18 @@ export function updatePlaybackProgress(state, { currentTime, duration, isPlaying
   state.playback.updatedAt = Date.now();
 
   if (current) {
-    if (title) current.title = title;
-    if (author) current.author = author;
-    if (thumbnail) current.thumbnail = thumbnail;
+    if (typeof title === 'string' && title.trim()) {
+      current.title = title.trim().slice(0, 300);
+    }
+    if (typeof author === 'string' && author.trim()) {
+      current.author = author.trim().slice(0, 120);
+    }
+    if (typeof thumbnail === 'string') {
+      const trimmed = thumbnail.trim();
+      if (trimmed.length <= 2048 && /^https:\/\//i.test(trimmed)) {
+        current.thumbnail = trimmed;
+      }
+    }
     // Save resume position for long media (> 2 min), clear near the end
     if (
       state.settings.resumePosition &&
@@ -554,7 +678,7 @@ export function updatePlaybackProgress(state, { currentTime, duration, isPlaying
       if (duration - currentTime <= 15 || currentTime < 5) {
         current.resumeTime = 0;
       } else {
-        current.resumeTime = Math.floor(currentTime);
+        current.resumeTime = Math.floor(Math.min(currentTime, 24 * 60 * 60));
       }
     }
   }
@@ -564,6 +688,7 @@ export function updatePlaybackProgress(state, { currentTime, duration, isPlaying
  * Playlist CRUD helpers.
  */
 export function createPlaylist(state, name) {
+  if (state.playlists.length >= MAX_PLAYLISTS) return null;
   const cleanName = String(name || '').trim().slice(0, 48);
   if (!cleanName) return null;
   const pl = {
@@ -610,19 +735,7 @@ export function cycleRepeatMode(state) {
 
 export function updateSettings(state, patch) {
   if (!patch || typeof patch !== 'object') return state.settings;
-  state.settings = {
-    ...state.settings,
-    ...patch,
-  };
-  if (patch.playbackRate !== undefined) {
-    const rate = Number(patch.playbackRate);
-    state.settings.playbackRate = Number.isFinite(rate) ? Math.min(4, Math.max(0.5, rate)) : 1.0;
-  }
-  if (Array.isArray(patch.disabledDomains)) {
-    state.settings.disabledDomains = [
-      ...new Set(patch.disabledDomains.map((d) => String(d).toLowerCase().trim()).filter(Boolean)),
-    ];
-  }
+  state.settings = sanitizeSettings(state.settings, patch);
   return state.settings;
 }
 

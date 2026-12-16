@@ -66,8 +66,17 @@ function sendMsg(payload) {
   return browser.runtime.sendMessage(payload);
 }
 
+function isSafeImageSrc(src) {
+  if (typeof src !== 'string' || !src) return false;
+  if (src.startsWith('../../icons/')) return true;
+  return /^https:\/\//i.test(src);
+}
+
 function setImgSafe(img, src) {
-  img.src = src || FALLBACK_THUMB;
+  img.referrerPolicy = 'no-referrer';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.src = isSafeImageSrc(src) ? src : FALLBACK_THUMB;
   img.onerror = () => {
     img.onerror = null;
     img.src = FALLBACK_THUMB;
@@ -512,6 +521,15 @@ el.btnClearAll.addEventListener('click', async () => {
 browser.runtime.onMessage.addListener((message) => {
   if (message?.type === 'NEXTQUEUE_STATE_UPDATED' && message.state) {
     render(message.state);
+  }
+  if (message?.type === 'NEXTQUEUE_PROGRESS_UPDATED' && currentState && message.playback) {
+    currentState.playback = { ...currentState.playback, ...message.playback };
+    const cur = getCurrentItem(currentState);
+    if (cur && message.currentItemId === currentState.currentItemId) {
+      if (Number.isFinite(message.duration)) cur.duration = message.duration;
+      if (Number.isFinite(message.resumeTime)) cur.resumeTime = message.resumeTime;
+    }
+    syncControlsUI();
   }
   if (message?.type === 'NEXTQUEUE_CONTROL' && activeMediaEl) {
     switch (message.action) {
