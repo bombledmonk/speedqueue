@@ -440,8 +440,12 @@ el.btnAddUrlToggle.addEventListener('click', () => {
 });
 
 el.btnOpenFull.addEventListener('click', async () => {
-  await sendMsg({ type: 'OPEN_FULL_PLAYER' });
-  window.close();
+  const res = await sendMsg({ type: 'OPEN_FULL_PLAYER' }).catch(() => null);
+  if (res?.ok) {
+    window.close();
+  } else {
+    showToast('Could not open queue');
+  }
 });
 
 el.btnGrantPerms.addEventListener('click', async () => {

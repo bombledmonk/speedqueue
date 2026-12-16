@@ -549,6 +549,141 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
     assert.equal(afterClampResist, 4, 'Resists YouTube clamping speed > 2x');
     assert.equal(afterReset, 1, 'One tap returns to 1x');
 
+    // 5b. Pill stability: a state sync arriving mid-tap must not replace the Queue button
+    const activePlNow = getActivePlaylist(state);
+    const tabSyncMsg = {
+      type: 'NEXTQUEUE_TAB_SYNC',
+      isPlayerTab: true,
+      currentItem: activePlNow.items[0],
+      nextItem: peekNextItem(state, 'https://m.youtube.com/watch?v=startVid000'),
+      queuedCanonicalUrls: activePlNow.items.map((i) => i.canonicalUrl),
+      remainingCount: getRemainingCount(state),
+      hasPrev: activePlNow.items.length > 1,
+      settings: state.settings,
+    };
+    await page.evaluate((msg) => window.__dispatchBgMessage(msg), tabSyncMsg);
+    const queueBtnPoint = await page.evaluate(() => {
+      const host = document.getElementById('nextqueue-floating-pill-host');
+      const root = window.__closedShadowRoots.get(host);
+      const btn = root.getElementById('nq-queue');
+      window.__pillQueueBtnBefore = btn;
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, label: btn.textContent };
+    });
+    assert.match(queueBtnPoint.label, /Queue/);
+    await page.mouse.move(queueBtnPoint.x, queueBtnPoint.y);
+    await page.mouse.down();
+    // Mid-tap background sync that would have rebuilt the old pill DOM
+    await page.evaluate((msg) => window.__dispatchBgMessage(msg), tabSyncMsg);
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+    const queueTapCheck = await page.evaluate(() => {
+      const host = document.getElementById('nextqueue-floating-pill-host');
+      const root = window.__closedShadowRoots.get(host);
+      const btn = root.getElementById('nq-queue');
+      return { sameNode: btn === window.__pillQueueBtnBefore, label: btn.textContent };
+    });
+    assert.equal(queueTapCheck.sameNode, true, 'Pill updates in place; Queue button survives mid-tap sync');
+    assert.equal(
+      dispatchedMessages.some((m) => m.type === 'OPEN_FULL_PLAYER'),
+      true,
+      'Queue button still opens the queue when a state sync arrives mid-tap',
+    );
+
+    // 5c. Stale/foreign page guard: never autoplay or show "Tap to play" overlay on a mismatched page
+    const overlayGuard = await page.evaluate(async (cleanupMsg) => {
+      // Context for this check: tab claims to be player, current item matches this page URL
+      const origSend = window.browser.runtime.sendMessage;
+      window.browser.runtime.sendMessage = async (msg) => {
+        if (msg.type === 'GET_TAB_CONTEXT') {
+          return {
+            ok: true,
+            isPlayerTab: true,
+            shouldAutoplay: false,
+            inQueue: true,
+            queueIndex: 0,
+            queuedCanonicalUrls: [],
+            remainingCount: 1,
+            currentItem: { url: 'https://m.youtube.com/watch?v=startVid000', title: 'Start Video' },
+            nextItem: null,
+            hasNext: false,
+            hasPrev: false,
+            settings: {
+              backgroundPlayFix: true,
+              autoAdvance: true,
+              showFloatingPill: true,
+              showThumbnailButtons: true,
+              upNextCountdown: true,
+              playbackRate: 1,
+              resumePosition: true,
+              hijackGuard: true,
+              disabledDomains: [],
+            },
+            playback: null,
+            sleepTimer: null,
+          };
+        }
+        return origSend(msg);
+      };
+      const video = document.getElementById('main-video');
+      const origPlay = video.play;
+      let attempts = 0;
+      window.__vidState.paused = true;
+      video.play = () => {
+        attempts += 1;
+        return Promise.reject(Object.assign(new Error('autoplay blocked'), { name: 'NotAllowedError' }));
+      };
+
+      await window.__dispatchBgMessage({
+        type: 'NEXTQUEUE_PLAYER_ACTIVATE',
+        item: { url: 'https://m.youtube.com/watch?v=otherVid999', title: 'Unrelated Video' },
+        settings: { backgroundPlayFix: true, autoAdvance: true, playbackRate: 1 },
+        hasNext: false,
+        hasPrev: true,
+        autoplay: true,
+      });
+      await new Promise((r) => setTimeout(r, 650));
+      const mismatchAttempts = attempts;
+      const overlayOnMismatch = Boolean(document.getElementById('nextqueue-tap-overlay'));
+
+      await window.__dispatchBgMessage({
+        type: 'NEXTQUEUE_PLAYER_ACTIVATE',
+        item: { url: 'https://m.youtube.com/watch?v=startVid000', title: 'Start Video' },
+        settings: { backgroundPlayFix: true, autoAdvance: true, playbackRate: 1 },
+        hasNext: false,
+        hasPrev: true,
+        autoplay: true,
+      });
+      await new Promise((r) => setTimeout(r, 650));
+      const overlayOnMatch = Boolean(document.getElementById('nextqueue-tap-overlay'));
+
+      // Cleanup: remove overlay via non-player sync, restore shim + play
+      video.play = origPlay;
+      window.__vidState.paused = false;
+      window.browser.runtime.sendMessage = origSend;
+      await window.__dispatchBgMessage(cleanupMsg);
+      return {
+        mismatchAttempts,
+        overlayOnMismatch,
+        overlayOnMatch,
+        overlayAfterCleanup: Boolean(document.getElementById('nextqueue-tap-overlay')),
+      };
+    }, {
+      type: 'NEXTQUEUE_TAB_SYNC',
+      isPlayerTab: false,
+      queuedCanonicalUrls: activePlNow.items.map((i) => i.canonicalUrl),
+      remainingCount: getRemainingCount(state),
+      hasPrev: activePlNow.items.length > 1,
+      nextItem: peekNextItem(state, 'https://m.youtube.com/watch?v=startVid000'),
+      hasNext: true,
+      currentItem: null,
+      settings: state.settings,
+    });
+    assert.equal(overlayGuard.mismatchAttempts, 0, 'Mismatched page does not attempt autoplay');
+    assert.equal(overlayGuard.overlayOnMismatch, false, 'Mismatched page never gets SpeedQueue tap-to-play overlay');
+    assert.equal(overlayGuard.overlayOnMatch, true, 'Matching player page can still show tap-to-play overlay when blocked');
+    assert.equal(overlayGuard.overlayAfterCleanup, false, 'Overlay is removed when tab stops being the player tab');
+
     // 6. YouTube Ad Guard: `.ad-showing` near end must NEVER show Up Next or fire NEXT_TRACK
     const nextCallsBeforeAd = dispatchedMessages.filter((m) => m.type === 'NEXT_TRACK').length;
     const adCheck = await page.evaluate(() => {

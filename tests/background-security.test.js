@@ -16,6 +16,9 @@ const storageData = {};
 const sentTabMessages = [];
 const runtimeMessages = [];
 let messageHandler = null;
+let onStartupHandler = null;
+let onUpdatedHandler = null;
+let onRemovedHandler = null;
 const tabsById = new Map();
 let nextTabId = 100;
 
@@ -24,7 +27,11 @@ globalThis.browser = {
     id: EXT_ID,
     getURL: (p) => `${EXT_PREFIX}${p}`,
     onInstalled: { addListener: () => {} },
-    onStartup: { addListener: () => {} },
+    onStartup: {
+      addListener: (fn) => {
+        onStartupHandler = fn;
+      },
+    },
     onMessage: {
       addListener: (fn) => {
         messageHandler = fn;
@@ -35,9 +42,22 @@ globalThis.browser = {
     },
   },
   tabs: {
-    onRemoved: { addListener: () => {} },
-    onUpdated: { addListener: () => {} },
-    query: async () => [],
+    onRemoved: {
+      addListener: (fn) => {
+        onRemovedHandler = fn;
+      },
+    },
+    onUpdated: {
+      addListener: (fn) => {
+        onUpdatedHandler = fn;
+      },
+    },
+    query: async (queryInfo) => {
+      // Broadcast tab-query (with url patterns) has no live web tabs in unit tests;
+      // query({}) returns all tabs for OPEN_FULL_PLAYER focus logic.
+      if (queryInfo && Array.isArray(queryInfo.url)) return [];
+      return Array.from(tabsById.values());
+    },
     get: async (id) => {
       const tab = tabsById.get(id);
       if (!tab) throw new Error('No tab');
@@ -386,4 +406,117 @@ test('IMPORT_STATE sanitizes malicious URLs, thumbnails, settings, and oversized
   assert.equal(typeof imported.settings.autoAdvance, 'boolean');
   assert.equal('evilSetting' in imported.settings, false);
   assert.deepEqual(imported.settings.disabledDomains, ['ok.example.com']);
+});
+
+async function seedPlayingPlayer() {
+  await resetState();
+  await send(
+    { type: 'ADD_TO_QUEUE', item: { url: 'https://m.youtube.com/watch?v=aaaaaaaaaaa', title: 'Track A' } },
+    popupSender,
+  );
+  await send(
+    { type: 'ADD_TO_QUEUE', item: { url: 'https://m.youtube.com/watch?v=bbbbbbbbbbb', title: 'Track B' } },
+    popupSender,
+  );
+  const sel = await send({ type: 'SELECT_ITEM', index: 0 }, popupSender);
+  assert.equal(sel.ok, true);
+  return storageData.speedqueue_state_v1;
+}
+
+test('browser startup clears player tab binding and playing state while preserving queue', async () => {
+  const state = await seedPlayingPlayer();
+  assert.equal(state.playerTabId, 100);
+  assert.equal(state.playback.isPlaying, true);
+  assert.equal(state.playlists[0].items.length, 2);
+
+  assert.equal(typeof onStartupHandler, 'function');
+  await onStartupHandler();
+
+  const after = storageData.speedqueue_state_v1;
+  assert.equal(after.playerTabId, null, 'Persisted tab ID is not trusted across restarts');
+  assert.equal(after.playback.isPlaying, false);
+  assert.equal(after.playlists[0].items.length, 2, 'Queue is preserved across restart');
+});
+
+test('stale playerTabId reused by an unrelated tab is not treated as player (no overlay/autoplay)', async () => {
+  await seedPlayingPlayer();
+  // Firefox may reuse tab ID 100 for a restored/unrelated tab
+  tabsById.set(100, { id: 100, url: 'https://example.com/unrelated', active: false });
+
+  const res = await send(
+    { type: 'GET_TAB_CONTEXT', url: 'https://example.com/unrelated', hasMedia: false },
+    contentSender(100, 'https://example.com/unrelated'),
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.isPlayerTab, false, 'Tab ID alone no longer grants player status');
+  assert.equal(res.shouldAutoplay, false);
+  assert.equal(res.currentItem, null);
+  assert.equal(res.nextItem, null);
+  assert.equal(res.playback, null);
+
+  // Even if the unrelated tab has a video, it must not be told to autoplay the queue item
+  const withMedia = await send(
+    { type: 'GET_TAB_CONTEXT', url: 'https://example.com/unrelated', hasMedia: true },
+    contentSender(100, 'https://example.com/unrelated'),
+  );
+  assert.equal(withMedia.isPlayerTab, false);
+  assert.equal(withMedia.shouldAutoplay, false);
+  assert.equal(withMedia.currentItem, null);
+
+  // On tab load complete, background clears stale binding and does NOT send activation
+  sentTabMessages.length = 0;
+  assert.equal(typeof onUpdatedHandler, 'function');
+  await onUpdatedHandler(100, { status: 'complete' });
+  assert.equal(storageData.speedqueue_state_v1.playerTabId, null);
+  assert.equal(storageData.speedqueue_state_v1.playback.isPlaying, false);
+  assert.equal(
+    sentTabMessages.some((m) => m.msg?.type === 'NEXTQUEUE_PLAYER_ACTIVATE'),
+    false,
+    'Unrelated restored tab is never activated as player',
+  );
+});
+
+test('valid bound player tab still receives autoplay activation and player context', async () => {
+  await seedPlayingPlayer();
+  // Tab 100 still shows current queued item Track A
+  tabsById.set(100, { id: 100, url: 'https://m.youtube.com/watch?v=aaaaaaaaaaa', active: true });
+
+  const res = await send(
+    { type: 'GET_TAB_CONTEXT', url: 'https://m.youtube.com/watch?v=aaaaaaaaaaa', hasMedia: true },
+    contentSender(100, 'https://m.youtube.com/watch?v=aaaaaaaaaaa'),
+  );
+  assert.equal(res.isPlayerTab, true);
+  assert.equal(res.shouldAutoplay, true);
+  assert.equal(res.currentItem.title, 'Track A');
+
+  sentTabMessages.length = 0;
+  await onUpdatedHandler(100, { status: 'complete' });
+  const activate = sentTabMessages.find((m) => m.msg?.type === 'NEXTQUEUE_PLAYER_ACTIVATE');
+  assert.ok(activate, 'Matching player tab receives activation on reload');
+  assert.equal(activate.msg.autoplay, true);
+});
+
+test('stale playerTabId is never navigated by NEXT_TRACK; a fresh tab is created instead', async () => {
+  await seedPlayingPlayer();
+  // Stale binding points at an unrelated tab
+  tabsById.set(100, { id: 100, url: 'https://example.com/unrelated', active: false });
+
+  const res = await send({ type: 'NEXT_TRACK', auto: false }, popupSender);
+  assert.equal(res.ok, true);
+  assert.equal(tabsById.get(100).url, 'https://example.com/unrelated', 'Unrelated tab is left untouched');
+  const state = storageData.speedqueue_state_v1;
+  const newTab = tabsById.get(state.playerTabId);
+  assert.ok(newTab, 'A new player tab was created');
+  assert.notEqual(state.playerTabId, 100);
+  assert.match(newTab.url, /bbbbbbbbbbb/);
+});
+
+test('OPEN_FULL_PLAYER focuses an existing queue tab instead of opening duplicates', async () => {
+  await resetState();
+  tabsById.set(555, { id: 555, url: `${EXT_PREFIX}src/player/player.html`, active: false });
+  const res = await send({ type: 'OPEN_FULL_PLAYER' }, popupSender);
+  assert.equal(res.ok, true);
+  assert.equal(res.focused, true);
+  assert.equal(tabsById.size, 1, 'No duplicate queue tab created');
+  assert.equal(tabsById.get(555).active, true);
 });

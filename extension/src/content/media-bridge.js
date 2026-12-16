@@ -167,6 +167,24 @@
     return `${Number.isInteger(rounded) ? rounded : rounded}×`;
   }
 
+  /**
+   * Does the current page URL correspond to the queued item this tab should play?
+   * Prevents stale player-tab bindings from autoplaying/overlaying unrelated pages.
+   */
+  function pageMatchesCurrentItem() {
+    if (!currentItem || typeof currentItem.url !== 'string' || !currentItem.url) return true;
+    const currentYt = extractYouTubeId(currentItem.url);
+    const pageYt = extractYouTubeId(location.href);
+    if (currentYt || pageYt) return Boolean(currentYt && pageYt && currentYt === pageYt);
+    try {
+      const cur = new URL(currentItem.url);
+      const page = new URL(location.href);
+      return cur.origin === page.origin && cur.pathname === page.pathname;
+    } catch {
+      return false;
+    }
+  }
+
   function findPrimaryMediaElement() {
     const candidates = Array.from(document.querySelectorAll('video, audio')).filter((el) => {
       if (el.tagName === 'AUDIO') return Boolean(el.currentSrc || el.src || el.querySelector('source'));
@@ -531,7 +549,7 @@
   // Player Tab Media Attachment & Autoplay
   // -------------------------------------------------------------------------
   function showTapToPlayOverlay(mediaEl) {
-    if (tapToPlayOverlay || !isPlayerTab) return;
+    if (tapToPlayOverlay || !isPlayerTab || !pageMatchesCurrentItem()) return;
     const host = document.createElement('div');
     host.id = 'nextqueue-tap-overlay';
     host.style.cssText =
@@ -628,13 +646,14 @@
   }
 
   function startAutoplayLoop() {
-    if (!isPlayerTab) return;
+    if (!isPlayerTab || !pageMatchesCurrentItem()) return;
     autoplayDeadline = Date.now() + 10000;
     attemptAutoplay(findPrimaryMediaElement() || primaryMedia);
     if (autoplayRetryTimer) return;
     autoplayRetryTimer = window.setInterval(() => {
-      if (!isPlayerTab || Date.now() > autoplayDeadline) {
+      if (!isPlayerTab || !pageMatchesCurrentItem() || Date.now() > autoplayDeadline) {
         stopAutoplayLoop();
+        if (!pageMatchesCurrentItem()) removeTapToPlayOverlay();
         return;
       }
       const best = findPrimaryMediaElement() || primaryMedia;
@@ -644,7 +663,7 @@
   }
 
   function attemptAutoplay(mediaEl) {
-    if (!isPlayerTab || Date.now() > autoplayDeadline) return;
+    if (!isPlayerTab || !pageMatchesCurrentItem() || Date.now() > autoplayDeadline) return;
     if (!mediaEl) {
       kickPlayInPageWorld();
       return;
@@ -1194,14 +1213,17 @@
     return Boolean(meta.hasMediaElement);
   }
 
+  let pillUi = null;
+
   function ensurePillHost() {
-    if (pillHost && document.documentElement.contains(pillHost)) return;
+    if (pillHost && pillShadow && pillUi && document.documentElement.contains(pillHost)) return;
     pillHost = document.createElement('div');
     pillHost.id = 'nextqueue-floating-pill-host';
     pillHost.style.cssText =
       'position:fixed;right:10px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));z-index:2147483646;pointer-events:auto;';
     pillShadow = pillHost.attachShadow({ mode: 'closed' });
     document.documentElement.appendChild(pillHost);
+    buildPillUi();
   }
 
   function removePillHost() {
@@ -1210,6 +1232,7 @@
       pillHost = null;
       pillShadow = null;
     }
+    pillUi = null;
   }
 
   function showPillToast(text) {
@@ -1222,57 +1245,34 @@
     pillToastTimer = setTimeout(() => el.classList.remove('show'), 1700);
   }
 
-  function renderFloatingPill() {
-    if (!shouldShowFloatingPill()) {
-      removePillHost();
-      return;
-    }
-    ensurePillHost();
+  function setShown(el, shown) {
+    if (!el) return;
+    el.style.display = shown ? '' : 'none';
+  }
 
-    const activeRate = primaryMedia ? primaryMedia.playbackRate : desiredRate;
-    const isFast = activeRate >= 1.95;
-    pillShadow.textContent = '';
-
+  /**
+   * Build the pill DOM once. Subsequent renders update text/classes/visibility in place,
+   * so an incoming state sync can never replace the button between pointerdown and click
+   * (which previously made "Queue"/speed taps intermittently do nothing on touch screens).
+   */
+  function buildPillUi() {
     const style = document.createElement('style');
-    if (pillCollapsed) {
-      style.textContent = `
-        .dot {
-          width: 44px; height: 44px; border-radius: 999px;
-          background: rgba(20, 18, 34, 0.92);
-          border: 1.5px solid rgba(139, 92, 246, 0.75);
-          color: #fff; font-family: system-ui, -apple-system, sans-serif;
-          font-weight: 800; font-size: 12px;
-          display: flex; align-items: center; justify-content: center;
-          box-shadow: 0 8px 24px rgba(0,0,0,0.45);
-          cursor: pointer; position: relative;
-        }
-        .badge {
-          position: absolute; top: -4px; right: -4px;
-          background: #ec4899; color: #fff; font-size: 10px; font-weight: 800;
-          min-width: 18px; height: 18px; border-radius: 999px;
-          display: flex; align-items: center; justify-content: center; padding: 0 4px;
-        }
-      `;
-      const btn = document.createElement('button');
-      btn.className = 'dot';
-      btn.title = 'Expand SpeedQueue bar';
-      btn.textContent = isFast ? formatRateLabel(activeRate) : 'SQ';
-      if (remainingCount > 0) {
-        const badgeEl = document.createElement('span');
-        badgeEl.className = 'badge';
-        badgeEl.textContent = String(remainingCount);
-        btn.appendChild(badgeEl);
-      }
-      btn.addEventListener('click', (e) => {
-        if (!e.isTrusted) return;
-        pillCollapsed = false;
-        renderFloatingPill();
-      });
-      pillShadow.append(style, btn);
-      return;
-    }
-
     style.textContent = `
+      .dot {
+        width: 44px; height: 44px; border-radius: 999px;
+        background: rgba(20, 18, 34, 0.92);
+        border: 1.5px solid rgba(139, 92, 246, 0.75);
+        color: #fff; font-family: system-ui, -apple-system, sans-serif;
+        font-weight: 800; font-size: 12px;
+        display: flex; align-items: center; justify-content: center;
+        box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+        cursor: pointer; position: relative;
+      }
+      .dot .badge {
+        position: absolute; top: -4px; right: -4px;
+        min-width: 18px; height: 18px; border-radius: 999px;
+        display: flex; align-items: center; justify-content: center; padding: 0 4px;
+      }
       .wrap {
         position: relative;
         font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
@@ -1329,6 +1329,16 @@
       }
     `;
 
+    const dot = document.createElement('button');
+    dot.className = 'dot';
+    dot.id = 'nq-dot';
+    dot.title = 'Expand SpeedQueue bar';
+    const dotLabel = document.createElement('span');
+    dotLabel.textContent = 'SQ';
+    const dotBadge = document.createElement('span');
+    dotBadge.className = 'badge';
+    dot.append(dotLabel, dotBadge);
+
     const wrap = document.createElement('div');
     wrap.className = 'wrap';
     const toast = document.createElement('div');
@@ -1337,92 +1347,148 @@
     const pill = document.createElement('div');
     pill.className = 'pill';
 
-    const makeBtn = (cls, label, title, onClick, withBadge = false) => {
+    const makeBtn = (id, cls, label) => {
       const b = document.createElement('button');
+      b.id = id;
       b.className = cls;
-      b.title = title;
-      b.textContent = label;
-      if (withBadge && remainingCount > 0) {
-        const badgeEl = document.createElement('span');
-        badgeEl.className = 'badge';
-        badgeEl.textContent = String(remainingCount);
-        b.appendChild(badgeEl);
-      }
-      b.addEventListener('click', (e) => {
-        if (!e.isTrusted) return;
-        onClick(e);
-      });
+      if (label !== undefined) b.textContent = label;
       return b;
     };
 
-    // (3A) One-Tap 2× Toggle + Faster Stepper (shown whenever a video/audio element exists)
-    if (primaryMedia) {
-      pill.append(
-        makeBtn(
-          isFast ? 'primary' : 'secondary',
-          isFast ? formatRateLabel(activeRate) : '2×',
-          isFast ? 'Tap to return to 1×' : 'Jump to 2× speed',
-          toggleTwoXSpeed,
-        ),
-        makeBtn('speed-plus', '+', 'Faster (2.25×, 2.5×, 3×, 3.5×, 4×)', stepFasterSpeed),
-      );
-      const div = document.createElement('span');
-      div.className = 'divider';
-      pill.appendChild(div);
-    }
+    const speedBtn = makeBtn('nq-speed', 'secondary', '2×');
+    const speedPlusBtn = makeBtn('nq-speed-plus', 'speed-plus', '+');
+    speedPlusBtn.title = 'Faster (2.25×, 2.5×, 3×, 3.5×, 4×)';
+    const speedDivider = document.createElement('span');
+    speedDivider.className = 'divider';
 
-    if (hasNext && (isPlayerTab || remainingCount > 0)) {
-      pill.append(
-        makeBtn('secondary', '⏭', 'Skip to next video in SpeedQueue', () => {
-          if (primaryMedia) primaryMedia.pause();
-          triggerAdvanceToQueue(false);
-        }),
-      );
-    }
+    const nextBtn = makeBtn('nq-next', 'secondary', '⏭');
+    nextBtn.title = 'Skip to next video in SpeedQueue';
 
-    if (!isPlayerTab) {
-      pill.append(
-        makeBtn(
-          inQueue ? 'secondary' : 'primary',
-          inQueue ? '✓ Q' : '+ Q',
-          'Add current page to Queue',
-          async () => {
-            const media = extractPageMediaMetadata();
-            const res = await browser.runtime
-              .sendMessage({ type: 'ADD_TO_QUEUE', item: media })
-              .catch(() => null);
-            if (res?.ok) {
-              inQueue = true;
-              showPillToast(res.deduplicated ? 'Already in Queue' : 'Added to Queue!');
-              setTimeout(() => refreshTabContext(), 300);
-            }
-          },
-          true,
-        ),
-      );
-    } else {
-      pill.append(
-        makeBtn(
-          'secondary',
-          'Queue',
-          'Open Queue',
-          () => {
-            browser.runtime.sendMessage({ type: 'OPEN_FULL_PLAYER' }).catch(() => {});
-          },
-          true,
-        ),
-      );
-    }
+    const queueBtn = makeBtn('nq-queue', 'primary');
+    queueBtn.title = 'Add current page to Queue';
+    const queueLabel = document.createElement('span');
+    queueLabel.textContent = '+ Q';
+    const queueBadge = document.createElement('span');
+    queueBadge.className = 'badge';
+    queueBtn.append(queueLabel, queueBadge);
 
-    pill.append(
-      makeBtn('close', '−', 'Minimize bar', () => {
-        pillCollapsed = true;
-        renderFloatingPill();
-      }),
-    );
+    const collapseBtn = makeBtn('nq-collapse', 'close', '−');
+    collapseBtn.title = 'Minimize bar';
 
+    pill.append(speedBtn, speedPlusBtn, speedDivider, nextBtn, queueBtn, collapseBtn);
     wrap.append(toast, pill);
-    pillShadow.append(style, wrap);
+    pillShadow.append(style, dot, wrap);
+
+    pillUi = {
+      dot,
+      dotLabel,
+      dotBadge,
+      wrap,
+      toast,
+      speedBtn,
+      speedPlusBtn,
+      speedDivider,
+      nextBtn,
+      queueBtn,
+      queueLabel,
+      queueBadge,
+      collapseBtn,
+    };
+
+    dot.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      pillCollapsed = false;
+      renderFloatingPill();
+    });
+
+    speedBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      toggleTwoXSpeed();
+    });
+
+    speedPlusBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      stepFasterSpeed();
+    });
+
+    nextBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      if (primaryMedia) primaryMedia.pause();
+      triggerAdvanceToQueue(false);
+    });
+
+    queueBtn.addEventListener('click', async (e) => {
+      if (!e.isTrusted) return;
+      if (isPlayerTab) {
+        const res = await browser.runtime
+          .sendMessage({ type: 'OPEN_FULL_PLAYER' })
+          .catch(() => null);
+        if (!res?.ok) showPillToast('Could not open queue');
+        return;
+      }
+      const media = extractPageMediaMetadata();
+      const res = await browser.runtime
+        .sendMessage({ type: 'ADD_TO_QUEUE', item: media })
+        .catch(() => null);
+      if (res?.ok) {
+        inQueue = true;
+        showPillToast(res.deduplicated ? 'Already in Queue' : 'Added to Queue!');
+        setTimeout(() => refreshTabContext(), 300);
+      }
+    });
+
+    collapseBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      pillCollapsed = true;
+      renderFloatingPill();
+    });
+  }
+
+  function renderFloatingPill() {
+    if (!shouldShowFloatingPill()) {
+      removePillHost();
+      return;
+    }
+    ensurePillHost();
+    const refs = pillUi;
+    if (!refs) return;
+
+    const activeRate = primaryMedia ? primaryMedia.playbackRate : desiredRate;
+    const isFast = activeRate >= 1.95;
+
+    // Collapsed dot vs expanded bar
+    setShown(refs.wrap, !pillCollapsed);
+    setShown(refs.dot, pillCollapsed);
+    refs.dotLabel.textContent = isFast ? formatRateLabel(activeRate) : 'SQ';
+    refs.dotBadge.textContent = remainingCount > 0 ? String(remainingCount) : '';
+    setShown(refs.dotBadge, remainingCount > 0);
+
+    // (3A) One-Tap 2× Toggle + Faster Stepper (shown whenever a video/audio element exists)
+    const showSpeed = Boolean(primaryMedia);
+    setShown(refs.speedBtn, showSpeed);
+    setShown(refs.speedPlusBtn, showSpeed);
+    setShown(refs.speedDivider, showSpeed);
+    if (showSpeed) {
+      refs.speedBtn.className = isFast ? 'primary' : 'secondary';
+      refs.speedBtn.textContent = isFast ? formatRateLabel(activeRate) : '2×';
+      refs.speedBtn.title = isFast ? 'Tap to return to 1×' : 'Jump to 2× speed';
+    }
+
+    // Skip button
+    setShown(refs.nextBtn, hasNext && (isPlayerTab || remainingCount > 0));
+
+    // Queue action: add-this-page on normal pages, open full queue on the player tab
+    if (isPlayerTab) {
+      refs.queueBtn.className = 'secondary';
+      refs.queueLabel.textContent = 'Queue';
+      refs.queueBtn.title = 'Open Queue';
+    } else {
+      refs.queueBtn.className = inQueue ? 'secondary' : 'primary';
+      refs.queueLabel.textContent = inQueue ? '✓ Q' : '+ Q';
+      refs.queueBtn.title = 'Add current page to Queue';
+    }
+    refs.queueBadge.textContent = remainingCount > 0 ? String(remainingCount) : '';
+    setShown(refs.queueBadge, remainingCount > 0);
   }
 
   // -------------------------------------------------------------------------
@@ -1438,6 +1504,10 @@
       });
       if (!res || !res.ok) return;
       isPlayerTab = Boolean(res.isPlayerTab);
+      if (!isPlayerTab) {
+        stopAutoplayLoop();
+        removeTapToPlayOverlay();
+      }
       inQueue = Boolean(res.inQueue);
       remainingCount = Number(res.remainingCount) || 0;
       currentItem = res.currentItem || null;
@@ -1578,6 +1648,10 @@
 
     if (message.type === 'NEXTQUEUE_TAB_SYNC') {
       isPlayerTab = Boolean(message.isPlayerTab);
+      if (!isPlayerTab) {
+        stopAutoplayLoop();
+        removeTapToPlayOverlay();
+      }
       // Only update queue context when the background explicitly included it for this tab
       if (Object.prototype.hasOwnProperty.call(message, 'currentItem')) {
         currentItem = message.currentItem || null;
@@ -1650,6 +1724,10 @@
     const best = findPrimaryMediaElement();
     if (!best || best !== primaryMedia) {
       detachPrimaryMedia();
+    }
+    if (isPlayerTab && !pageMatchesCurrentItem()) {
+      stopAutoplayLoop();
+      removeTapToPlayOverlay();
     }
     setTimeout(() => refreshTabContext(), 350);
   };

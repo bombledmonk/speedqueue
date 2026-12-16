@@ -1,6 +1,6 @@
 {
   "name": "speedqueue",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Universal Play Next media queue, YouTube-style Up Next autoplay, background playback, and one-tap 2x-4x speed control for web browsers.",
   "repository": {
     "type": "git",
@@ -13,6 +13,7 @@
     "test": "node --test tests/media-utils.test.js tests/queue-store.test.js tests/background-security.test.js",
     "test:e2e": "node --test tests/e2e.test.js",
     "test:all": "node --test tests/*.test.js",
+    "test:live": "node scripts/live-test.js",
     "lint": "web-ext lint --source-dir=extension",
     "build": "web-ext build --source-dir=extension --artifacts-dir=dist --overwrite-dest",
     "build:xpi": "node scripts/build-xpi.js",

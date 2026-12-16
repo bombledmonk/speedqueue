@@ -69,12 +69,13 @@ extension/
 scripts/
 ├── generate-icons.js             # Pure-Node PNG icon generator
 ├── capture-screenshots.js        # Generates store/README screenshots via Playwright
+├── live-test.js                  # Live m.youtube.com integration test (real background + content scripts)
 ├── build-xpi.js                  # Copies built ZIP to dist/speedqueue-firefox.xpi
 └── serve-xpi.js                  # Optional LAN/Tailscale installer server for phone testing
 tests/
 ├── media-utils.test.js           # URL & metadata unit tests
 ├── queue-store.test.js           # Queue/playlist/repeat/sleep state machine unit tests
-├── background-security.test.js   # Message privilege separation, probing & import hardening tests
+├── background-security.test.js   # Message privilege separation, probing, import & player-tab lifecycle tests
 └── e2e.test.js                   # Playwright mobile-viewport E2E browser test suite
 ```
 
@@ -94,12 +95,15 @@ No bundler or transpiler is required — everything in `extension/` is plain, re
 
 ```bash
 npm install
-npm test          # Fast unit tests (queue engine + URL/media utils)
-npm run test:e2e  # Playwright mobile-viewport browser E2E suite
-npm run test:all  # Unit + E2E tests
+npm test          # Fast unit + background-security tests (no browser needed)
+npm run test:e2e  # Playwright mobile-viewport E2E suite (mocked m.youtube.com fixture)
+npm run test:all  # All deterministic tests (unit + security + Playwright E2E)
+npm run test:live # Live integration test against real m.youtube.com (needs network + Chrome/Edge)
 npm run lint      # Validate manifest & code via web-ext lint
 npm run build     # Package distributable ZIP in dist/
 ```
+
+> **Testing note:** `test:live` drives the actual `page-world.js`, `media-bridge.js`, and `background.js` logic against live mobile YouTube in a 390×844 Chromium viewport. It catches real-router issues that synthetic mocks miss (stale metadata, missing suggested videos, YouTube CSP). See [docs/TESTING.md](docs/TESTING.md) for the full layered testing strategy and real-device checklist.
 
 For Firefox Add-ons (AMO) submission notes and ready-to-paste store copy, see [AMO_LISTING.md](AMO_LISTING.md).
 

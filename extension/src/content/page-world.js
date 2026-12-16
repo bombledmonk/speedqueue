@@ -240,12 +240,46 @@
       } catch {
         // Ignore history restrictions
       }
-      setTimeout(kickPlaybackInPageWorld, 250);
-      setTimeout(kickPlaybackInPageWorld, 900);
-      setTimeout(kickPlaybackInPageWorld, 1800);
+      schedulePlayKicks();
       return true;
     } catch {
       return false;
+    }
+  }
+
+  function schedulePlayKicks() {
+    setTimeout(kickPlaybackInPageWorld, 250);
+    setTimeout(kickPlaybackInPageWorld, 900);
+    setTimeout(kickPlaybackInPageWorld, 1800);
+  }
+
+  /**
+   * Ask YouTube's own SPA router to navigate by clicking a temporary same-origin
+   * watch link. On m.youtube.com (and desktop YouTube) the app intercepts watch
+   * anchor clicks and performs a full route transition: URL, watch metadata, and
+   * suggested videos all refresh while the live <video> element + audio focus stay
+   * alive. (Calling movie_player.loadVideoById alone only swaps the stream and
+   * leaves YouTube's page data stale/blank.)
+   */
+  function navigateViaYouTubeLink(videoId) {
+    const link = document.createElement('a');
+    link.href = `/watch?v=${encodeURIComponent(videoId)}`;
+    link.style.cssText = 'display:none!important';
+    link.setAttribute('aria-hidden', 'true');
+    link.tabIndex = -1;
+    (document.body || document.documentElement).appendChild(link);
+    try {
+      link.click();
+    } catch {
+      // Ignore
+    } finally {
+      setTimeout(() => {
+        try {
+          link.remove();
+        } catch {
+          // Ignore
+        }
+      }, 1500);
     }
   }
 
@@ -275,9 +309,9 @@
     const watchUrl = `/watch?v=${encodeURIComponent(videoId)}`;
 
     // CRITICAL FOR SCREEN-OFF ON ANDROID:
-    // When the screen is actually OFF / tab is backgrounded, `yt-navigate` on m.youtube.com
-    // relies on requestAnimationFrame (which Android pauses!). `player.loadVideoById()`
-    // talks directly to the media thread and loads + plays audio even with the screen OFF!
+    // When the screen is actually OFF / tab is backgrounded, YouTube's router relies on
+    // requestAnimationFrame (which Android pauses!). `player.loadVideoById()` talks
+    // directly to the media thread and loads + plays audio even with the screen OFF.
     if (isPageActuallyHidden()) {
       if (tryDirectPlayerLoad(videoId, watchUrl)) {
         reply(true, 'loadVideoById-background');
@@ -286,54 +320,62 @@
     }
 
     const startHref = location.href;
-
-    // Screen is ON: try YouTube's internal SPA router first so title/comments/URL update cleanly
-    const app = document.querySelector('ytd-app, ytm-app');
-    if (app) {
-      try {
-        const endpoint = {
-          commandMetadata: {
-            webCommandMetadata: {
-              url: watchUrl,
-              webPageType: 'WEB_PAGE_TYPE_WATCH',
-              rootVe: 3832,
-            },
-          },
-          watchEndpoint: { videoId },
-        };
-        if (typeof app.fire === 'function') {
-          app.fire('yt-navigate', { endpoint });
-        } else {
-          app.dispatchEvent(
-            new CustomEvent('yt-navigate', {
-              bubbles: true,
-              composed: true,
-              detail: { endpoint },
-            }),
-          );
-        }
-      } catch {
-        // Fall through to direct player load
+    const verifySuccess = (strategy) => {
+      if (location.href !== startHref && location.href.includes(videoId)) {
+        schedulePlayKicks();
+        reply(true, strategy);
+        return true;
       }
-    }
+      return false;
+    };
+
+    // Screen is ON: let YouTube's own router handle the transition (verified live on
+    // m.youtube.com: URL updates within ~30ms; title/related videos refresh ~1s later).
+    navigateViaYouTubeLink(videoId);
 
     setTimeout(() => {
-      if (location.href !== startHref && location.href.includes(videoId)) {
-        setTimeout(kickPlaybackInPageWorld, 250);
-        setTimeout(kickPlaybackInPageWorld, 900);
-        setTimeout(kickPlaybackInPageWorld, 1800);
-        reply(true, 'yt-navigate');
-        return;
+      if (verifySuccess('anchor-click')) return;
+
+      // Fallback for Polymer apps that expose fire('yt-navigate') (e.g. some desktop builds)
+      const app = document.querySelector('ytd-app, ytm-app');
+      if (app) {
+        try {
+          const endpoint = {
+            commandMetadata: {
+              webCommandMetadata: {
+                url: watchUrl,
+                webPageType: 'WEB_PAGE_TYPE_WATCH',
+                rootVe: 3832,
+              },
+            },
+            watchEndpoint: { videoId },
+          };
+          if (typeof app.fire === 'function') {
+            app.fire('yt-navigate', { endpoint });
+          } else {
+            app.dispatchEvent(
+              new CustomEvent('yt-navigate', {
+                bubbles: true,
+                composed: true,
+                detail: { endpoint },
+              }),
+            );
+          }
+        } catch {
+          // Fall through to direct player load
+        }
       }
 
-      // Fallback to direct player.loadVideoById
-      if (tryDirectPlayerLoad(videoId, watchUrl)) {
-        reply(true, 'loadVideoById-fallback');
-        return;
-      }
-
-      reply(false, 'fallback-tab-update');
-    }, 380);
+      setTimeout(() => {
+        if (verifySuccess('yt-navigate-event')) return;
+        // Last resort: swap the stream directly (metadata may stay stale, but playback continues)
+        if (tryDirectPlayerLoad(videoId, watchUrl)) {
+          reply(true, 'loadVideoById-fallback');
+          return;
+        }
+        reply(false, 'fallback-tab-update');
+      }, 320);
+    }, 340);
   }
 
   // -------------------------------------------------------------------------
