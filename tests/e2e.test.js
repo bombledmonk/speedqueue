@@ -910,10 +910,63 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
     await page.waitForTimeout(100);
     assert.equal(state.settings.showThumbnailButtons, false);
 
-    // Test Player Page
+    // Add extra items so the queue page is scrollable on a phone viewport
+    addToQueue(state, { url: 'https://m.youtube.com/watch?v=gamma3333333', title: 'Gamma Video' });
+    addToQueue(state, { url: 'https://m.youtube.com/watch?v=delta4444444', title: 'Delta Video' });
+    addToQueue(state, { url: 'https://m.youtube.com/watch?v=epsilon55555', title: 'Epsilon Video' });
+
+    // Test Player Page (mobile queue management)
     await page.goto(`${baseUrl}/src/player/player.html`, { waitUntil: 'networkidle' });
     await page.waitForSelector('.queue-item');
-    assert.equal(await page.locator('.queue-item').count(), 2);
+    assert.equal(await page.locator('.queue-item').count(), 5);
+
+    const mobileLayout = await page.evaluate(() => {
+      const topBtn = document.getElementById('btn-media-tab-top');
+      const playRect = document.getElementById('btn-play').getBoundingClientRect();
+      const miniRect = document.querySelector('.mini-btn')?.getBoundingClientRect();
+      const header = document.querySelector('.header');
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        topVisible: Boolean(topBtn) && topBtn.offsetParent !== null,
+        topText: topBtn ? topBtn.textContent : '',
+        playHeight: Math.round(playRect.height),
+        miniWidth: miniRect ? Math.round(miniRect.width) : 0,
+        headerPosition: header ? getComputedStyle(header).position : '',
+      };
+    });
+    assert.ok(mobileLayout.overflow <= 1, 'Player page has no horizontal overflow at 390px');
+    assert.equal(mobileLayout.topVisible, true, 'Sticky Media Tab jump button is present');
+    assert.match(mobileLayout.topText, /Media Tab/);
+    assert.equal(mobileLayout.headerPosition, 'sticky', 'Header stays pinned while scrolling');
+    assert.ok(mobileLayout.playHeight >= 58, 'Play button has a large mobile touch target');
+    assert.ok(mobileLayout.miniWidth >= 42, 'Queue row action buttons are thumb-friendly');
+
+    const focusBefore = dispatchedMessages.filter((m) => m.type === 'FOCUS_PLAYER_TAB').length;
+    await page.click('#btn-media-tab-top');
+    await page.waitForTimeout(100);
+    assert.equal(
+      dispatchedMessages.filter((m) => m.type === 'FOCUS_PLAYER_TAB').length,
+      focusBefore + 1,
+      'Top Media Tab button switches to the playing media tab',
+    );
+
+    await page.click('.queue-item:nth-child(1) .queue-main');
+    await page.waitForTimeout(100);
+    assert.equal(state.currentIndex, 0, 'Tapping a queue item selects it for playback');
+    assert.match(await page.textContent('#toast'), /Playing in Media Tab/);
+    assert.match(await page.textContent('#btn-media-tab-top'), /Media Tab/);
+
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await page.waitForTimeout(120);
+    const stickyCheck = await page.evaluate(() => {
+      const r = document.getElementById('btn-media-tab-top').getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, innerHeight: window.innerHeight, scrollY: window.scrollY };
+    });
+    assert.ok(stickyCheck.scrollY > 0, 'Player page scrolls with a long queue');
+    assert.ok(
+      stickyCheck.top >= 0 && stickyCheck.bottom <= stickyCheck.innerHeight,
+      'Media Tab jump button stays visible while scrolling the queue',
+    );
 
     assert.deepEqual(errors, [], 'Zero console/page errors in Popup & Player UIs');
     await context.close();

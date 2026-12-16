@@ -29,6 +29,7 @@ const el = {
   stageTitle: document.getElementById('stage-title'),
   stageAuthor: document.getElementById('stage-author'),
   btnJumpTab: document.getElementById('btn-jump-tab'),
+  btnMediaTabTop: document.getElementById('btn-media-tab-top'),
 
   seekBar: document.getElementById('seek-bar'),
   timeCur: document.getElementById('time-cur'),
@@ -64,6 +65,15 @@ function showToast(msg) {
 
 function sendMsg(payload) {
   return browser.runtime.sendMessage(payload);
+}
+
+async function openMediaTab() {
+  try {
+    const res = await sendMsg({ type: 'FOCUS_PLAYER_TAB' });
+    if (!res?.ok) showToast('No playing media tab yet');
+  } catch {
+    showToast('Could not switch to media tab');
+  }
 }
 
 function isSafeImageSrc(src) {
@@ -251,13 +261,22 @@ function render(state) {
     el.playlistSelect.appendChild(opt);
   }
 
-  // Stage info
+  // Stage info + Media Tab jump targets
   const current = getCurrentItem(state);
+  const pl = getActivePlaylist(state);
+  const canOpenMediaTab = Boolean(state.playerTabId) || Boolean(current) || pl.items.length > 0;
+  const showMediaTabButton = canOpenMediaTab && !activeMediaEl;
+
+  if (el.btnMediaTabTop) {
+    el.btnMediaTabTop.classList.toggle('hidden', !showMediaTabButton);
+    el.btnMediaTabTop.textContent = state.playback.isPlaying ? '▶ Media Tab' : 'Media Tab ↗';
+  }
+
   if (current) {
     setImgSafe(el.stageThumb, current.thumbnail);
     el.stageTitle.textContent = current.title;
     el.stageAuthor.textContent = current.author || current.domain;
-    el.btnJumpTab.classList.toggle('hidden', Boolean(activeMediaEl));
+    el.btnJumpTab.classList.toggle('hidden', !showMediaTabButton);
   } else {
     setImgSafe(el.stageThumb, '');
     el.stageTitle.textContent = 'Nothing Playing';
@@ -277,7 +296,6 @@ function render(state) {
   syncControlsUI();
 
   // Queue list
-  const pl = getActivePlaylist(state);
   el.queueTitle.textContent = `${pl.name} (${pl.items.length})`;
   el.queueList.textContent = '';
   el.queueEmpty.classList.toggle('hidden', pl.items.length > 0);
@@ -293,7 +311,10 @@ function render(state) {
     main.addEventListener('click', async () => {
       if (classifyDirectMediaUrl(item.url)) requestedItemId = item.id;
       const res = await sendMsg({ type: 'SELECT_ITEM', id: item.id, focusTab: false });
-      if (res?.state) render(res.state);
+      if (res?.state) {
+        render(res.state);
+        if (!classifyDirectMediaUrl(item.url)) showToast('Playing in Media Tab');
+      }
     });
 
     const thumb = document.createElement('img');
@@ -371,7 +392,8 @@ el.btnStartDirect.addEventListener('click', () => {
   el.autoplayBanner.classList.add('hidden');
 });
 
-el.btnJumpTab.addEventListener('click', () => sendMsg({ type: 'FOCUS_PLAYER_TAB' }));
+el.btnJumpTab.addEventListener('click', () => openMediaTab());
+if (el.btnMediaTabTop) el.btnMediaTabTop.addEventListener('click', () => openMediaTab());
 
 el.btnPlay.addEventListener('click', async () => {
   if (activeMediaEl) {

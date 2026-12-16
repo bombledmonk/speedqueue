@@ -759,22 +759,20 @@ browser.runtime.onMessage.addListener((message, sender) => {
       }
 
       case 'FOCUS_PLAYER_TAB': {
-        const existing = await getValidPlayerTab(state.playerTabId);
+        const candidate = await getValidPlayerTab(state.playerTabId);
+        const existing = candidate && tabMatchesQueuedOrPlayedMedia(candidate, state) ? candidate : null;
         if (existing) {
           await browser.tabs.update(existing.id, { active: true });
           return { ok: true };
         }
+        if (candidate && !existing) state.playerTabId = null;
         const current = getCurrentItem(state) || selectItem(state, { index: 0 });
         if (current) {
           await openOrNavigatePlayerTab(state, current, { focusTab: true });
           await saveState(state);
           return { ok: true };
         }
-        await browser.tabs.create({
-          url: browser.runtime.getURL('src/player/player.html'),
-          active: true,
-        });
-        return { ok: true };
+        return { ok: false, error: 'No playing media tab' };
       }
 
       case 'OPEN_FULL_PLAYER': {

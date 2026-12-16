@@ -11,12 +11,15 @@
     <header class="header">
       <div class="brand">
         <img src="../../icons/icon-48.png" alt="SpeedQueue" class="brand-icon" />
-        <div>
+        <div class="brand-text">
           <h1>SpeedQueue</h1>
           <div class="subtitle">Universal Media Queue &amp; Speed Player</div>
         </div>
       </div>
-      <select id="playlist-select" class="playlist-select" aria-label="Playlist"></select>
+      <div class="header-actions">
+        <select id="playlist-select" class="playlist-select" aria-label="Playlist"></select>
+        <button id="btn-media-tab-top" type="button" class="btn-primary btn-sm media-tab-btn" title="Switch to the tab playing your media">Media Tab ↗</button>
+      </div>
     </header>
 
     <main class="layout">
