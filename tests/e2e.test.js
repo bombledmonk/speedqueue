@@ -165,6 +165,23 @@ async function clickClosedShadowButton(page, hostSelector, text) {
   await page.mouse.click(point.x, point.y);
 }
 
+async function clickClosedShadowId(page, hostSelector, elementId) {
+  const point = await page.evaluate(
+    ({ hostSelector: sel, id }) => {
+      const host = document.querySelector(sel);
+      const root = host && window.__closedShadowRoots?.get(host);
+      if (!root) return null;
+      const btn = root.getElementById(id);
+      if (!btn) return null;
+      const rect = btn.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    },
+    { hostSelector, id: elementId },
+  );
+  assert.ok(point, `Expected trusted-click target #${elementId} inside ${hostSelector}`);
+  await page.mouse.click(point.x, point.y);
+}
+
 test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-Off', { skip: !executablePath }, async (t) => {
   const { server, baseUrl } = await startExtensionStaticServer();
   const browser = await chromium.launch({
@@ -784,6 +801,63 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
       'Screen-off transition uses direct movie_player.loadVideoById (bypasses paused rAF)',
     );
     assert.match(screenOffRes.newHref, /videoTwo222/, 'URL updated cleanly to next video');
+
+    // 9. Non-player pill: main Queue button always opens SpeedQueue; separate + Page adds current page
+    await page.evaluate(
+      (msg) => window.__dispatchBgMessage(msg),
+      {
+        type: 'NEXTQUEUE_TAB_SYNC',
+        isPlayerTab: false,
+        queuedCanonicalUrls: getActivePlaylist(state).items.map((i) => i.canonicalUrl),
+        remainingCount: getRemainingCount(state),
+        hasPrev: true,
+        nextItem: null,
+        hasNext: false,
+        currentItem: null,
+        settings: state.settings,
+      },
+    );
+    const nonPlayerPill = await page.evaluate(() => {
+      const host = document.getElementById('nextqueue-floating-pill-host');
+      const root = window.__closedShadowRoots.get(host);
+      const add = root.getElementById('nq-add');
+      const q = root.getElementById('nq-queue');
+      return {
+        addLabel: add.textContent,
+        addShown: add.style.display !== 'none',
+        queueLabel: q.firstElementChild?.textContent || '',
+        queueShown: q.style.display !== 'none',
+      };
+    });
+    assert.equal(nonPlayerPill.addShown, true, 'Non-player pill shows a separate + Page add control');
+    assert.match(nonPlayerPill.addLabel, /^(?:\+ Page|✓ Page)$/);
+    assert.equal(nonPlayerPill.queueShown, true, 'Non-player pill always shows the main Queue button');
+    assert.equal(nonPlayerPill.queueLabel, 'Queue');
+
+    const openCallsBefore = dispatchedMessages.filter((m) => m.type === 'OPEN_FULL_PLAYER').length;
+    const itemsBeforeQueueClick = getActivePlaylist(state).items.length;
+    await clickClosedShadowId(page, '#nextqueue-floating-pill-host', 'nq-queue');
+    await page.waitForTimeout(150);
+    assert.equal(
+      dispatchedMessages.filter((m) => m.type === 'OPEN_FULL_PLAYER').length,
+      openCallsBefore + 1,
+      'Non-player Queue button opens SpeedQueue',
+    );
+    assert.equal(
+      getActivePlaylist(state).items.length,
+      itemsBeforeQueueClick,
+      'Clicking the main Queue button does not silently add/modify the queue',
+    );
+
+    const addCallsBefore = dispatchedMessages.filter((m) => m.type === 'ADD_TO_QUEUE').length;
+    await clickClosedShadowId(page, '#nextqueue-floating-pill-host', 'nq-add');
+    await page.waitForTimeout(200);
+    assert.equal(
+      dispatchedMessages.filter((m) => m.type === 'ADD_TO_QUEUE').length,
+      addCallsBefore + 1,
+      '+ Page adds the current page to the queue',
+    );
+
     assert.deepEqual(pageErrors, [], 'Zero uncaught page errors');
 
     await context.close();

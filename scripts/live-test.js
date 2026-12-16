@@ -294,17 +294,25 @@ try {
   const injected = await page.evaluate(() => {
     const pill = document.getElementById('nextqueue-floating-pill-host');
     const root = pill ? window.__closedShadowRoots.get(pill) : null;
+    const add = root ? root.getElementById('nq-add') : null;
+    const q = root ? root.getElementById('nq-queue') : null;
     return {
       thumbs: document.querySelectorAll('.nq-thumb-btn').length,
       inPlayer: document.querySelectorAll('#player-container-id .nq-thumb-btn, #movie_player .nq-thumb-btn').length,
       pillExists: Boolean(root),
       pillClosed: Boolean(pill) && pill.shadowRoot === null,
       pillButtons: root ? Array.from(root.querySelectorAll('button')).map((b) => b.id) : [],
+      addShown: add ? add.style.display !== 'none' : null,
+      addLabel: add ? add.textContent : '',
+      queueLabel: q ? q.firstElementChild?.textContent || '' : '',
     };
   });
   assert.ok(injected.thumbs > 0, 'Thumbnail + buttons injected on live YouTube cards');
   assert.equal(injected.inPlayer, 0, 'No + button injected inside the live player');
   assert.equal(injected.pillClosed, true, 'Live pill uses closed Shadow DOM');
+  assert.equal(injected.addShown, true, 'Non-player pill shows separate + Page button');
+  assert.equal(injected.addLabel, '+ Page');
+  assert.equal(injected.queueLabel, 'Queue', 'Main Queue button is always present on non-player pages');
   ok('thumbnail + buttons & closed-shadow pill injected', `${injected.thumbs} buttons`);
 
   // Queue Video A (current page), adopt tab 1 as player, then queue Video B as Play Next

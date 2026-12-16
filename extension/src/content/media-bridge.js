@@ -1364,10 +1364,15 @@
     const nextBtn = makeBtn('nq-next', 'secondary', '⏭');
     nextBtn.title = 'Skip to next video in SpeedQueue';
 
+    // Separate quick-add control for the current page (non-player tabs only).
+    const addBtn = makeBtn('nq-add', 'secondary', '+ Page');
+    addBtn.title = 'Add current page to Queue';
+
+    // Main Queue button is always present and always opens the SpeedQueue page.
     const queueBtn = makeBtn('nq-queue', 'primary');
-    queueBtn.title = 'Add current page to Queue';
+    queueBtn.title = 'Open SpeedQueue';
     const queueLabel = document.createElement('span');
-    queueLabel.textContent = '+ Q';
+    queueLabel.textContent = 'Queue';
     const queueBadge = document.createElement('span');
     queueBadge.className = 'badge';
     queueBtn.append(queueLabel, queueBadge);
@@ -1375,7 +1380,7 @@
     const collapseBtn = makeBtn('nq-collapse', 'close', '−');
     collapseBtn.title = 'Minimize bar';
 
-    pill.append(speedBtn, speedPlusBtn, speedDivider, nextBtn, queueBtn, collapseBtn);
+    pill.append(speedBtn, speedPlusBtn, speedDivider, nextBtn, addBtn, queueBtn, collapseBtn);
     wrap.append(toast, pill);
     pillShadow.append(style, dot, wrap);
 
@@ -1389,6 +1394,7 @@
       speedPlusBtn,
       speedDivider,
       nextBtn,
+      addBtn,
       queueBtn,
       queueLabel,
       queueBadge,
@@ -1417,15 +1423,9 @@
       triggerAdvanceToQueue(false);
     });
 
-    queueBtn.addEventListener('click', async (e) => {
+    addBtn.addEventListener('click', async (e) => {
       if (!e.isTrusted) return;
-      if (isPlayerTab) {
-        const res = await browser.runtime
-          .sendMessage({ type: 'OPEN_FULL_PLAYER' })
-          .catch(() => null);
-        if (!res?.ok) showPillToast('Could not open queue');
-        return;
-      }
+      if (isPlayerTab) return;
       const media = extractPageMediaMetadata();
       const res = await browser.runtime
         .sendMessage({ type: 'ADD_TO_QUEUE', item: media })
@@ -1435,6 +1435,14 @@
         showPillToast(res.deduplicated ? 'Already in Queue' : 'Added to Queue!');
         setTimeout(() => refreshTabContext(), 300);
       }
+    });
+
+    queueBtn.addEventListener('click', async (e) => {
+      if (!e.isTrusted) return;
+      const res = await browser.runtime
+        .sendMessage({ type: 'OPEN_FULL_PLAYER' })
+        .catch(() => null);
+      if (!res?.ok) showPillToast('Could not open queue');
     });
 
     collapseBtn.addEventListener('click', (e) => {
@@ -1477,16 +1485,18 @@
     // Skip button
     setShown(refs.nextBtn, hasNext && (isPlayerTab || remainingCount > 0));
 
-    // Queue action: add-this-page on normal pages, open full queue on the player tab
-    if (isPlayerTab) {
-      refs.queueBtn.className = 'secondary';
-      refs.queueLabel.textContent = 'Queue';
-      refs.queueBtn.title = 'Open Queue';
-    } else {
-      refs.queueBtn.className = inQueue ? 'secondary' : 'primary';
-      refs.queueLabel.textContent = inQueue ? '✓ Q' : '+ Q';
-      refs.queueBtn.title = 'Add current page to Queue';
+    // Quick-add current page: only on normal (non-player) tabs, as a separate secondary control
+    setShown(refs.addBtn, !isPlayerTab);
+    if (!isPlayerTab) {
+      refs.addBtn.className = 'secondary';
+      refs.addBtn.textContent = inQueue ? '✓ Page' : '+ Page';
+      refs.addBtn.title = inQueue ? 'Already in Queue — open Queue to manage it' : 'Add current page to Queue';
     }
+
+    // Main Queue button: always opens the full SpeedQueue page (never just silently adds)
+    refs.queueBtn.className = 'primary';
+    refs.queueLabel.textContent = 'Queue';
+    refs.queueBtn.title = 'Open SpeedQueue';
     refs.queueBadge.textContent = remainingCount > 0 ? String(remainingCount) : '';
     setShown(refs.queueBadge, remainingCount > 0);
   }
