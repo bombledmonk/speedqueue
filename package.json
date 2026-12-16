@@ -15,8 +15,10 @@
     "test:all": "node --test tests/*.test.js",
     "test:live": "node scripts/live-test.js",
     "lint": "web-ext lint --source-dir=extension",
-    "build": "web-ext build --source-dir=extension --artifacts-dir=dist --overwrite-dest",
-    "build:xpi": "node scripts/build-xpi.js",
+    "build:web": "web-ext build --source-dir=extension --artifacts-dir=dist --overwrite-dest",
+    "build": "npm run build:web && npm run build:xpi",
+    "build:xpi": "node scripts/build-xpi.js && node scripts/ensure-server.js",
+    "serve": "node scripts/serve-xpi.js",
     "dev:android": "web-ext run --target=firefox-android --source-dir=extension"
   },
   "devDependencies": {

@@ -100,8 +100,27 @@ npm run test:e2e  # Playwright mobile-viewport E2E suite (mocked m.youtube.com f
 npm run test:all  # All deterministic tests (unit + security + Playwright E2E)
 npm run test:live # Live integration test against real m.youtube.com (needs network + Chrome/Edge)
 npm run lint      # Validate manifest & code via web-ext lint
-npm run build     # Package distributable ZIP in dist/
+npm run build     # Build ZIP + XPI, ensure local installer server is running, print phone URLs
+npm run serve     # Run the LAN/Tailscale installer server in the foreground (port 8787)
 ```
+
+### Downloading builds on your phone (local network)
+
+`npm run build` automatically packages `dist/speedqueue-firefox.xpi` and ensures the local installer server is running on port `8787`. It prints ready-to-open URLs for your phone:
+
+- **Same Wi-Fi:** `http://<this-computer-LAN-IP>:8787/`
+- **Tailscale (from anywhere):** `http://<tailscale-ip-or-magicdns>:8787/`
+
+Routes:
+
+- `/` — mobile-friendly install page (shows version, size, built time, and whether the build is Mozilla-signed or unsigned)
+- `/speedqueue.xpi` — latest build with `application/x-xpinstall` (Firefox install prompt)
+- `/download.xpi` — latest build as a file download
+- `/health` — JSON status used by the build script
+
+The server reads the newest SpeedQueue artifact from `dist/` on every request, so after a rebuild you only need to **refresh the install page** — no restart needed. If the server was stopped (e.g., after a reboot), the next build restarts it automatically. The detached server logs are suppressed when started by the build; run `npm run serve` manually to see server logs or stop/restart it.
+
+> **Note:** Local builds are unsigned. Firefox Nightly/Beta/Developer/Iceraven can install them directly (or via the Debug menu → *Install extension from file*). Stable Firefox for Android needs a Mozilla-signed build — upload the `.zip` to AMO, or place a signed `.xpi` in `dist/` and the installer page will serve it automatically.
 
 > **Testing note:** `test:live` drives the actual `page-world.js`, `media-bridge.js`, and `background.js` logic against live mobile YouTube in a 390×844 Chromium viewport. It catches real-router issues that synthetic mocks miss (stale metadata, missing suggested videos, YouTube CSP). See [docs/TESTING.md](docs/TESTING.md) for the full layered testing strategy and real-device checklist.
 

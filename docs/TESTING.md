@@ -62,3 +62,12 @@ Some things cannot be fully automated on a headless Windows machine: Firefox for
 7. **Popup open full queue:** tapping "Open Full Queue" opens the queue page (or shows a toast if the browser refuses to open a tab).
 
 If a device issue appears, capture: browser version, exact page/site, what was tapped, whether audio was playing with screen off, and console logs from remote debugging.
+
+## Local-network phone download flow
+
+- Run `npm run build` — it builds the ZIP/XPI and starts (or reuses) the local installer server on port `8787`, printing phone URLs for Wi-Fi and Tailscale.
+- On the phone, open the printed URL (or `http://localhost:8787/` from the computer) and use **Install Directly in Firefox** / **Download .xpi File**.
+- The landing page shows the current version, build time, file size, and signing status; it always serves the newest artifact in `dist/`, so refresh after rebuilding.
+- Check `/health` on the computer to confirm what is being served:
+  `http://127.0.0.1:8787/health` → `{ ok, version, artifact, size, mtimeMs, signed, pid }`.
+- If the phone cannot reach the LAN URL, ensure Windows Firewall allows Node.js on private networks and that both devices are on the same Wi-Fi (or Tailscale is connected).
