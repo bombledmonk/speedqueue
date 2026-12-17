@@ -6,7 +6,7 @@ Everything you need to submit **SpeedQueue** publicly at https://addons.mozilla.
 
 ## 1. Upload Package
 Run `npm run build` and upload:
-- `dist/speedqueue_play_next_queue_speed_control-1.0.5.zip`
+- `dist/speedqueue_play_next_queue_speed_control-1.0.6.zip`
 
 **Source code question ("Do you need to submit source code?"):** Select **No** — all files inside `extension/` are plain, unminified JavaScript, HTML, and CSS with no bundler or code generator.
 

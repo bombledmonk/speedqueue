@@ -13,6 +13,7 @@ import {
   deletePlaylist,
   getActivePlaylist,
   getCurrentItem,
+  getRemainingCount,
   hydrateState,
   moveItem,
   peekNextItem,
@@ -225,8 +226,7 @@ test('invalid URLs are rejected without mutating the queue', () => {
   assert.equal(getActivePlaylist(state).items.length, 0);
 });
 
-test('hydrateState drops unsafe items/history and sanitizes settings', () => {
-  const hydrated = hydrateState({
+test('hydrateState drops unsafe items/history and sanitizes settings', () => {  const hydrated = hydrateState({
     playlists: [
       {
         id: 'up_next',
@@ -249,4 +249,19 @@ test('hydrateState drops unsafe items/history and sanitizes settings', () => {
   assert.equal(hydrated.settings.autoAdvance, true);
   assert.equal(hydrated.settings.playbackRate, 4);
   assert.deepEqual(hydrated.settings.disabledDomains, ['good.example']);
+});
+
+test('getRemainingCount reports upcoming items excluding the currently playing item', () => {
+  const state = createInitialState();
+  addToQueue(state, { url: 'https://example.com/1.mp3', title: 'One' });
+  addToQueue(state, { url: 'https://example.com/2.mp3', title: 'Two' });
+  addToQueue(state, { url: 'https://example.com/3.mp3', title: 'Three' });
+
+  assert.equal(getRemainingCount(state), 3, 'Nothing playing yet: all items are upcoming');
+  selectItem(state, { index: 0 });
+  assert.equal(getRemainingCount(state), 2, 'Current item is excluded from upcoming count');
+  selectItem(state, { index: 2 });
+  assert.equal(getRemainingCount(state), 0, 'Last item playing: nothing left upcoming');
+  clearQueue(state);
+  assert.equal(getRemainingCount(state), 0);
 });

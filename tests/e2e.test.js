@@ -914,6 +914,7 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
     addToQueue(state, { url: 'https://m.youtube.com/watch?v=gamma3333333', title: 'Gamma Video' });
     addToQueue(state, { url: 'https://m.youtube.com/watch?v=delta4444444', title: 'Delta Video' });
     addToQueue(state, { url: 'https://m.youtube.com/watch?v=epsilon55555', title: 'Epsilon Video' });
+    state.playerTabId = 1;
 
     // Test Player Page (mobile queue management)
     await page.goto(`${baseUrl}/src/player/player.html`, { waitUntil: 'networkidle' });
@@ -950,11 +951,35 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
       'Top Media Tab button switches to the playing media tab',
     );
 
+    // Full queue page has the same Playlists / History / Settings tabs as the popup
+    for (const tab of ['playlists', 'history', 'settings']) {
+      await page.click(`.nav-btn[data-tab="${tab}"]`);
+      assert.equal(
+        await page.locator(`#tab-${tab}`).evaluate((node) => node.classList.contains('active')),
+        true,
+        `Player page ${tab} tab opens`,
+      );
+      assert.equal(
+        await page.locator(`.nav-btn[data-tab="${tab}"]`).evaluate((node) => node.getAttribute('aria-selected')),
+        'true',
+      );
+    }
+    assert.equal(await page.isChecked('#set-thumb-btns'), false, 'Player settings reflect current state');
+    await page.click('#set-thumb-btns');
+    await page.waitForTimeout(100);
+    assert.equal(state.settings.showThumbnailButtons, true, 'Player settings toggle updates state');
+    await page.click('.nav-btn[data-tab="queue"]');
+
     await page.click('.queue-item:nth-child(1) .queue-main');
     await page.waitForTimeout(100);
     assert.equal(state.currentIndex, 0, 'Tapping a queue item selects it for playback');
     assert.match(await page.textContent('#toast'), /Playing in Media Tab/);
     assert.match(await page.textContent('#btn-media-tab-top'), /Media Tab/);
+    assert.equal(
+      await page.locator('.queue-item:nth-child(1) .mini-btn').first().getAttribute('aria-label'),
+      'Move Beta Video down',
+      'Queue row actions expose semantic aria-labels',
+    );
 
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
     await page.waitForTimeout(120);

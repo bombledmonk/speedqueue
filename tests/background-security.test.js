@@ -19,6 +19,7 @@ let messageHandler = null;
 let onStartupHandler = null;
 let onUpdatedHandler = null;
 let onRemovedHandler = null;
+let storageSetCount = 0;
 const tabsById = new Map();
 let nextTabId = 100;
 
@@ -105,6 +106,7 @@ globalThis.browser = {
         return { ...storageData };
       },
       set: async (obj) => {
+        storageSetCount += 1;
         Object.assign(storageData, obj);
       },
     },
@@ -519,4 +521,62 @@ test('OPEN_FULL_PLAYER focuses an existing queue tab instead of opening duplicat
   assert.equal(res.focused, true);
   assert.equal(tabsById.size, 1, 'No duplicate queue tab created');
   assert.equal(tabsById.get(555).active, true);
+});
+
+test('FOCUS_PLAYER_TAB focuses an existing media tab but never starts playback implicitly', async () => {
+  await resetState();
+  await send(
+    { type: 'ADD_TO_QUEUE', item: { url: 'https://m.youtube.com/watch?v=aaaaaaaaaaa', title: 'Track A' } },
+    popupSender,
+  );
+  await send(
+    { type: 'ADD_TO_QUEUE', item: { url: 'https://m.youtube.com/watch?v=bbbbbbbbbbb', title: 'Track B' } },
+    popupSender,
+  );
+
+  const res = await send({ type: 'FOCUS_PLAYER_TAB' }, popupSender);
+  assert.equal(res.ok, false, 'No media tab exists yet');
+  const state = storageData.speedqueue_state_v1;
+  assert.equal(state.playerTabId, null);
+  assert.equal(state.currentIndex, -1, 'Clicking Media Tab must not advance/select the first item');
+  assert.equal(state.playback.isPlaying, false, 'Clicking Media Tab must not start playback');
+  assert.equal(tabsById.size, 0, 'No background media tab is created');
+
+  // Once a real player tab is bound to the current item, focusing works.
+  await seedPlayingPlayer();
+  tabsById.set(100, { id: 100, url: 'https://m.youtube.com/watch?v=aaaaaaaaaaa', active: false });
+  const focus = await send({ type: 'FOCUS_PLAYER_TAB' }, popupSender);
+  assert.equal(focus.ok, true);
+  assert.equal(tabsById.get(100).active, true);
+});
+
+test('REPORT_PROGRESS avoids writing storage on every routine tick', async () => {
+  await seedPlayingPlayer();
+  tabsById.set(100, { id: 100, url: 'https://m.youtube.com/watch?v=aaaaaaaaaaa', active: true });
+  const sender = contentSender(100, 'https://m.youtube.com/watch?v=aaaaaaaaaaa');
+
+  const before = storageSetCount;
+  const first = await send(
+    { type: 'REPORT_PROGRESS', progress: { currentTime: 10, duration: 300, isPlaying: true } },
+    sender,
+  );
+  assert.equal(first.ok, true);
+  const afterFirst = storageSetCount;
+  assert.equal(afterFirst, before + 1, 'First progress report persists state');
+
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const second = await send(
+    { type: 'REPORT_PROGRESS', progress: { currentTime: 13, duration: 300, isPlaying: true } },
+    sender,
+  );
+  assert.equal(second.ok, true);
+  assert.equal(storageSetCount, afterFirst, 'Routine progress ticks within 15s do not write storage');
+
+  // Pause transition persists immediately
+  const third = await send(
+    { type: 'REPORT_PROGRESS', progress: { currentTime: 14, duration: 300, isPlaying: false } },
+    sender,
+  );
+  assert.equal(third.ok, true);
+  assert.equal(storageSetCount, afterFirst + 1, 'Play/pause transitions persist immediately');
 });

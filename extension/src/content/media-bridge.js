@@ -487,6 +487,8 @@
 
     const card = document.createElement('div');
     card.className = 'card';
+    card.setAttribute('role', 'status');
+    card.setAttribute('aria-live', 'polite');
 
     const top = document.createElement('div');
     top.className = 'top';
@@ -552,6 +554,9 @@
     if (tapToPlayOverlay || !isPlayerTab || !pageMatchesCurrentItem()) return;
     const host = document.createElement('div');
     host.id = 'nextqueue-tap-overlay';
+    host.setAttribute('role', 'dialog');
+    host.setAttribute('aria-modal', 'true');
+    host.setAttribute('aria-label', 'SpeedQueue playback ready');
     host.style.cssText =
       'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:rgba(10,10,18,0.62);backdrop-filter:blur(6px);';
     const shadow = host.attachShadow({ mode: 'closed' });
@@ -975,6 +980,8 @@
     `;
     const bar = document.createElement('div');
     bar.className = 'bar';
+    bar.setAttribute('role', 'status');
+    bar.setAttribute('aria-live', 'polite');
     const txt = document.createElement('span');
     txt.textContent = message;
     bar.appendChild(txt);
@@ -1098,19 +1105,25 @@
         continue;
       }
 
+      const canonical = canonicalizeLocalUrl(href);
+      const existingBtn = container.querySelector(':scope > .nq-thumb-btn');
+      if (existingBtn) {
+        // Fast path for already-instrumented cards (avoids forced layout on every scan)
+        const alreadyQueued = queuedCanonicalUrls.has(canonical);
+        existingBtn.classList.toggle('nq-queued', alreadyQueued);
+        const label = alreadyQueued ? '✓' : '+';
+        if (existingBtn.textContent !== label) existingBtn.textContent = label;
+        existingBtn.setAttribute(
+          'aria-label',
+          alreadyQueued ? 'Video is in SpeedQueue' : 'Add video to SpeedQueue',
+        );
+        continue;
+      }
+
       // Skip tiny icons/avatars or active main video player container
       const rect = container.getBoundingClientRect();
       if (rect.width < 95 || rect.height < 52) continue;
       if (container.querySelector('video')) continue;
-
-      const canonical = canonicalizeLocalUrl(href);
-      const existingBtn = container.querySelector(':scope > .nq-thumb-btn');
-      if (existingBtn) {
-        const alreadyQueued = queuedCanonicalUrls.has(canonical);
-        existingBtn.classList.toggle('nq-queued', alreadyQueued);
-        existingBtn.textContent = alreadyQueued ? '✓' : '+';
-        continue;
-      }
 
       const computedPos = window.getComputedStyle(container).position;
       if (computedPos === 'static') {
@@ -1190,11 +1203,19 @@
   }
 
   function scheduleThumbnailScan() {
-    if (thumbScanTimer) return;
-    thumbScanTimer = setTimeout(() => {
+    if (thumbScanTimer || document.hidden) return;
+    const run = () => {
       thumbScanTimer = null;
       scanAndInjectThumbnailButtons();
-    }, 350);
+    };
+    if (typeof requestIdleCallback === 'function') {
+      thumbScanTimer = setTimeout(() => {
+        thumbScanTimer = null;
+        requestIdleCallback(run, { timeout: 700 });
+      }, 400);
+    } else {
+      thumbScanTimer = setTimeout(run, 450);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1333,6 +1354,7 @@
     dot.className = 'dot';
     dot.id = 'nq-dot';
     dot.title = 'Expand SpeedQueue bar';
+    dot.setAttribute('aria-label', 'Expand SpeedQueue controls');
     const dotLabel = document.createElement('span');
     dotLabel.textContent = 'SQ';
     const dotBadge = document.createElement('span');
@@ -1344,6 +1366,8 @@
     const toast = document.createElement('div');
     toast.className = 'toast';
     toast.id = 'nq-toast';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
     const pill = document.createElement('div');
     pill.className = 'pill';
 
@@ -1356,21 +1380,26 @@
     };
 
     const speedBtn = makeBtn('nq-speed', 'secondary', '2×');
+    speedBtn.setAttribute('aria-label', 'Toggle 2× playback speed');
     const speedPlusBtn = makeBtn('nq-speed-plus', 'speed-plus', '+');
     speedPlusBtn.title = 'Faster (2.25×, 2.5×, 3×, 3.5×, 4×)';
+    speedPlusBtn.setAttribute('aria-label', 'Increase playback speed');
     const speedDivider = document.createElement('span');
     speedDivider.className = 'divider';
 
     const nextBtn = makeBtn('nq-next', 'secondary', '⏭');
     nextBtn.title = 'Skip to next video in SpeedQueue';
+    nextBtn.setAttribute('aria-label', 'Skip to next item in queue');
 
     // Separate quick-add control for the current page (non-player tabs only).
     const addBtn = makeBtn('nq-add', 'secondary', '+ Page');
     addBtn.title = 'Add current page to Queue';
+    addBtn.setAttribute('aria-label', 'Add current page to queue');
 
     // Main Queue button is always present and always opens the SpeedQueue page.
     const queueBtn = makeBtn('nq-queue', 'primary');
     queueBtn.title = 'Open SpeedQueue';
+    queueBtn.setAttribute('aria-label', 'Open SpeedQueue');
     const queueLabel = document.createElement('span');
     queueLabel.textContent = 'Queue';
     const queueBadge = document.createElement('span');
@@ -1379,6 +1408,7 @@
 
     const collapseBtn = makeBtn('nq-collapse', 'close', '−');
     collapseBtn.title = 'Minimize bar';
+    collapseBtn.setAttribute('aria-label', 'Minimize SpeedQueue controls');
 
     pill.append(speedBtn, speedPlusBtn, speedDivider, nextBtn, addBtn, queueBtn, collapseBtn);
     wrap.append(toast, pill);
@@ -1434,6 +1464,8 @@
         inQueue = true;
         showPillToast(res.deduplicated ? 'Already in Queue' : 'Added to Queue!');
         setTimeout(() => refreshTabContext(), 300);
+      } else {
+        showPillToast('Could not add to queue');
       }
     });
 
@@ -1480,6 +1512,10 @@
       refs.speedBtn.className = isFast ? 'primary' : 'secondary';
       refs.speedBtn.textContent = isFast ? formatRateLabel(activeRate) : '2×';
       refs.speedBtn.title = isFast ? 'Tap to return to 1×' : 'Jump to 2× speed';
+      refs.speedBtn.setAttribute(
+        'aria-label',
+        isFast ? `Playback speed ${formatRateLabel(activeRate)} — return to 1×` : 'Jump to 2× playback speed',
+      );
     }
 
     // Skip button
@@ -1491,12 +1527,20 @@
       refs.addBtn.className = 'secondary';
       refs.addBtn.textContent = inQueue ? '✓ Page' : '+ Page';
       refs.addBtn.title = inQueue ? 'Already in Queue — open Queue to manage it' : 'Add current page to Queue';
+      refs.addBtn.setAttribute(
+        'aria-label',
+        inQueue ? 'Current page is already in queue' : 'Add current page to queue',
+      );
     }
 
     // Main Queue button: always opens the full SpeedQueue page (never just silently adds)
     refs.queueBtn.className = 'primary';
     refs.queueLabel.textContent = 'Queue';
-    refs.queueBtn.title = 'Open SpeedQueue';
+    refs.queueBtn.title = remainingCount > 0 ? `Open SpeedQueue — ${remainingCount} up next` : 'Open SpeedQueue';
+    refs.queueBtn.setAttribute(
+      'aria-label',
+      remainingCount > 0 ? `Open SpeedQueue, ${remainingCount} item${remainingCount === 1 ? '' : 's'} up next` : 'Open SpeedQueue',
+    );
     refs.queueBadge.textContent = remainingCount > 0 ? String(remainingCount) : '';
     setShown(refs.queueBadge, remainingCount > 0);
   }
@@ -1672,9 +1716,11 @@
       if (Object.prototype.hasOwnProperty.call(message, 'hasNext')) {
         hasNext = Boolean(message.hasNext);
       }
+      const remainingCountProp = Object.prototype.hasOwnProperty.call(message, 'remainingCount');
       remainingCount = Number(message.remainingCount) || 0;
       hasPrev = Boolean(message.hasPrev);
-      if (remainingCount === 0) {
+      const hasNextProp = Object.prototype.hasOwnProperty.call(message, 'hasNext');
+      if (remainingCountProp && remainingCount === 0 && !(hasNextProp && message.hasNext)) {
         nextItem = null;
         hasNext = false;
       }
@@ -1710,12 +1756,17 @@
   document.addEventListener('fullscreenchange', () => renderFloatingPill());
 
   const observer = new MutationObserver(() => {
+    if (document.hidden) return;
     const best = findPrimaryMediaElement();
     if (best && best !== primaryMedia) {
       attachToMediaElement(best);
       renderFloatingPill();
     }
     scheduleThumbnailScan();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) scheduleThumbnailScan();
   });
 
   if (document.body) {

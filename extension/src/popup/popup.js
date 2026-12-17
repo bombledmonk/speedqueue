@@ -71,6 +71,7 @@ const el = {
   setResumePos: document.getElementById('set-resume-pos'),
   setNativeDirect: document.getElementById('set-native-direct'),
   btnExportJson: document.getElementById('btn-export-json'),
+  btnImportJson: document.getElementById('btn-import-json'),
   inputImportJson: document.getElementById('input-import-json'),
 
   toast: document.getElementById('toast'),
@@ -162,10 +163,12 @@ function renderNowPlaying(state) {
   el.npTimeDur.textContent = duration > 0 ? formatDuration(duration) : '--:--';
 
   el.btnPlayPause.textContent = state.playback.isPlaying ? '⏸' : '▶';
+  el.btnPlayPause.setAttribute('aria-label', state.playback.isPlaying ? 'Pause' : 'Play');
   el.btnShuffle.classList.toggle('active', Boolean(state.shuffle));
   el.btnRepeat.classList.toggle('active', state.repeatMode !== 'off');
   el.btnRepeat.textContent = state.repeatMode === 'one' ? '🔂' : '🔁';
   el.btnRate.textContent = `${Number(state.settings.playbackRate || 1).toFixed(2).replace(/\.00$/, '.0')}×`;
+  el.btnRate.setAttribute('aria-label', `Playback speed ${el.btnRate.textContent}`);
 
   if (state.sleepTimer.mode === 'end_of_track') {
     el.sleepSelect.value = 'end_of_track';
@@ -234,6 +237,7 @@ function renderQueueList(state) {
       upBtn.className = 'mini-btn';
       upBtn.title = 'Move Up';
       upBtn.textContent = '▲';
+      upBtn.setAttribute('aria-label', `Move ${item.title} up`);
       upBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const res = await sendMsg({ type: 'MOVE_ITEM', fromIndex: index, toIndex: index - 1 });
@@ -247,6 +251,7 @@ function renderQueueList(state) {
       downBtn.className = 'mini-btn';
       downBtn.title = 'Move Down';
       downBtn.textContent = '▼';
+      downBtn.setAttribute('aria-label', `Move ${item.title} down`);
       downBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const res = await sendMsg({ type: 'MOVE_ITEM', fromIndex: index, toIndex: index + 1 });
@@ -259,6 +264,7 @@ function renderQueueList(state) {
     delBtn.className = 'mini-btn danger';
     delBtn.title = 'Remove';
     delBtn.textContent = '✕';
+    delBtn.setAttribute('aria-label', `Remove ${item.title} from queue`);
     delBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const res = await sendMsg({ type: 'REMOVE_ITEM', id: item.id });
@@ -303,12 +309,16 @@ function renderPlaylistsTab(state) {
       del.className = 'mini-btn danger';
       del.title = 'Delete Playlist';
       del.textContent = '✕';
+      del.setAttribute('aria-label', `Delete playlist ${pl.name}`);
       del.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (!window.confirm(`Delete playlist "${pl.name}" and all its items?`)) return;
         const res = await sendMsg({ type: 'DELETE_PLAYLIST', playlistId: pl.id });
         if (res?.state) {
           renderAll(res.state);
           showToast('Playlist deleted');
+        } else {
+          showToast('Could not delete playlist');
         }
       });
       li.appendChild(del);
@@ -362,24 +372,30 @@ function renderHistoryTab(state) {
     nextBtn.className = 'mini-btn';
     nextBtn.title = 'Play Next';
     nextBtn.textContent = '⏭';
+    nextBtn.setAttribute('aria-label', `Play ${item.title} next`);
     nextBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const res = await sendMsg({ type: 'PLAY_NEXT', item });
       if (res?.state) {
         renderAll(res.state);
         showToast('Queued to Play Next');
+      } else {
+        showToast('Could not queue item');
       }
     });
     const addBtn = document.createElement('button');
     addBtn.className = 'mini-btn';
     addBtn.title = 'Add to Queue';
     addBtn.textContent = '+';
+    addBtn.setAttribute('aria-label', `Add ${item.title} to queue`);
     addBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const res = await sendMsg({ type: 'ADD_TO_QUEUE', item });
       if (res?.state) {
         renderAll(res.state);
         showToast('Added to Queue');
+      } else {
+        showToast('Could not add item');
       }
     });
 
@@ -415,7 +431,9 @@ function renderAll(state) {
 
 function switchNavTab(name) {
   document.querySelectorAll('.nav-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.tab === name);
+    const active = btn.dataset.tab === name;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
   });
   document.querySelectorAll('.tab-panel').forEach((panel) => {
     panel.classList.toggle('active', panel.id === `tab-${name}`);
@@ -471,12 +489,14 @@ async function submitPastedUrl(mode) {
   const res = await sendMsg({
     type: mode === 'next' ? 'PLAY_NEXT' : 'ADD_TO_QUEUE',
     item: { url: parsed },
-  });
+  }).catch(() => null);
   if (res?.ok && res.state) {
     el.urlInput.value = '';
     el.urlForm.classList.add('hidden');
     renderAll(res.state);
     showToast(mode === 'next' ? 'Playing Next!' : 'Added to Queue!');
+  } else {
+    showToast('Could not add URL to queue');
   }
 }
 
@@ -490,19 +510,23 @@ el.btnUrlNext.addEventListener('click', () => submitPastedUrl('next'));
 // Current tab quick-add
 el.btnPagePlayNext.addEventListener('click', async () => {
   if (!activeTabMedia) return;
-  const res = await sendMsg({ type: 'PLAY_NEXT', item: activeTabMedia });
-  if (res?.state) {
+  const res = await sendMsg({ type: 'PLAY_NEXT', item: activeTabMedia }).catch(() => null);
+  if (res?.ok && res.state) {
     renderAll(res.state);
     showToast('Queued to Play Next!');
+  } else {
+    showToast('Could not queue current page');
   }
 });
 
 el.btnPageAddQueue.addEventListener('click', async () => {
   if (!activeTabMedia) return;
-  const res = await sendMsg({ type: 'ADD_TO_QUEUE', item: activeTabMedia });
-  if (res?.state) {
+  const res = await sendMsg({ type: 'ADD_TO_QUEUE', item: activeTabMedia }).catch(() => null);
+  if (res?.ok && res.state) {
     renderAll(res.state);
     showToast(res.deduplicated ? 'Already in Queue' : 'Added to Queue!');
+  } else {
+    showToast('Could not queue current page');
   }
 });
 
@@ -513,10 +537,12 @@ el.btnPagePlayNow.addEventListener('click', async () => {
     item: activeTabMedia,
     adoptTabId: activeTabId,
     focusTab: false,
-  });
-  if (res?.state) {
+  }).catch(() => null);
+  if (res?.ok && res.state) {
     renderAll(res.state);
     showToast('Playing Now!');
+  } else {
+    showToast('Could not start playback');
   }
 });
 
@@ -553,8 +579,12 @@ el.btnRepeat.addEventListener('click', async () => {
 });
 
 el.btnFocusTab.addEventListener('click', async () => {
-  await sendMsg({ type: 'FOCUS_PLAYER_TAB' });
-  window.close();
+  const res = await sendMsg({ type: 'FOCUS_PLAYER_TAB' }).catch(() => null);
+  if (res?.ok) {
+    window.close();
+  } else {
+    showToast('No playing media tab yet');
+  }
 });
 
 el.npSeek.addEventListener('input', () => {
@@ -601,10 +631,13 @@ el.btnClearPlayed.addEventListener('click', async () => {
 });
 
 el.btnClearQueue.addEventListener('click', async () => {
-  const res = await sendMsg({ type: 'CLEAR_QUEUE' });
+  if (!window.confirm('Clear the entire queue? Playlists will be kept.')) return;
+  const res = await sendMsg({ type: 'CLEAR_QUEUE' }).catch(() => null);
   if (res?.state) {
     renderAll(res.state);
     showToast('Queue cleared');
+  } else {
+    showToast('Could not clear queue');
   }
 });
 
@@ -623,10 +656,13 @@ el.createPlaylistForm.addEventListener('submit', async (e) => {
 
 // History
 el.btnClearHistory.addEventListener('click', async () => {
-  const res = await sendMsg({ type: 'CLEAR_HISTORY' });
+  if (!window.confirm('Clear playback history?')) return;
+  const res = await sendMsg({ type: 'CLEAR_HISTORY' }).catch(() => null);
   if (res?.state) {
     renderAll(res.state);
     showToast('History cleared');
+  } else {
+    showToast('Could not clear history');
   }
 });
 
@@ -664,6 +700,10 @@ el.btnExportJson.addEventListener('click', () => {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast('Backup exported');
+});
+
+el.btnImportJson.addEventListener('click', () => {
+  el.inputImportJson.click();
 });
 
 el.inputImportJson.addEventListener('change', async () => {

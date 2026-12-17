@@ -23,7 +23,7 @@ html, body {
   color: var(--text);
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 14px;
-  min-width: 340px;
+  min-width: 300px;
   max-width: 100%;
   min-height: 520px;
 }
@@ -108,8 +108,9 @@ html, body {
 }
 
 .icon-chip {
-  height: 34px;
-  padding: 0 10px;
+  height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -156,13 +157,13 @@ html, body {
 .url-form input,
 .inline-form input {
   width: 100%;
-  height: 40px;
+  height: 44px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
   padding: 0 12px;
-  font-size: 13px;
+  font-size: 16px;
 }
 
 .url-form-actions {
@@ -205,6 +206,7 @@ html, body {
 button, .file-label {
   font-family: inherit;
   cursor: pointer;
+  touch-action: manipulation;
   transition: transform 0.1s ease, opacity 0.15s ease;
 }
 
@@ -212,12 +214,20 @@ button:active {
   transform: scale(0.97);
 }
 
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+.file-label:focus-within {
+  outline: 2px solid #a855f7;
+  outline-offset: 2px;
+}
+
 .btn-primary {
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
   color: #fff;
   border: none;
   border-radius: 10px;
-  height: 40px;
+  height: 44px;
   padding: 0 14px;
   font-weight: 700;
   font-size: 13px;
@@ -228,7 +238,7 @@ button:active {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 10px;
-  height: 40px;
+  height: 44px;
   padding: 0 14px;
   font-weight: 700;
   font-size: 13px;
@@ -242,15 +252,17 @@ button:active {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 10px;
-  height: 40px;
-  min-width: 40px;
+  height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
   font-weight: 700;
+  font-size: 13px;
 }
 
 .btn-sm {
-  height: 34px;
+  height: 44px;
   padding: 0 12px;
-  font-size: 12px;
+  font-size: 12.5px;
 }
 
 /* Quick-Add Current Tab */
@@ -310,13 +322,18 @@ button:active {
 
 .quick-add-buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 10px;
 }
 
 .quick-add-buttons .btn-primary,
 .quick-add-buttons .btn-secondary {
-  flex: 1;
+  flex: 1 1 40%;
+}
+
+.quick-add-buttons .btn-ghost {
+  flex: 1 1 100%;
 }
 
 /* Now Playing */
@@ -334,8 +351,8 @@ button:active {
 }
 
 .icon-btn {
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.06);
@@ -351,8 +368,21 @@ button:active {
 .progress-wrap input[type="range"] {
   width: 100%;
   accent-color: #a855f7;
-  height: 6px;
+  height: 28px;
   cursor: pointer;
+}
+
+.progress-wrap input[type="range"]::-webkit-slider-thumb {
+  width: 20px;
+  height: 20px;
+}
+
+.progress-wrap input[type="range"]::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: #a855f7;
 }
 
 .time-row {
@@ -371,8 +401,8 @@ button:active {
 }
 
 .ctrl-btn {
-  width: 42px;
-  height: 42px;
+  width: 46px;
+  height: 44px;
   border-radius: 999px;
   border: none;
   background: transparent;
@@ -386,13 +416,13 @@ button:active {
 }
 
 .play-btn {
-  width: 50px;
-  height: 50px;
+  width: 54px;
+  height: 54px;
   border-radius: 999px;
   border: none;
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
   color: #fff;
-  font-size: 20px;
+  font-size: 21px;
   box-shadow: 0 6px 18px rgba(124, 58, 237, 0.45);
 }
 
@@ -400,18 +430,18 @@ button:active {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 10px;
+  margin-top: 8px;
   flex-wrap: wrap;
 }
 
 .pill-chip {
-  height: 30px;
-  padding: 0 10px;
+  height: 42px;
+  padding: 0 12px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.06);
   color: var(--text);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
 }
 
@@ -451,7 +481,8 @@ button:active {
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
-  padding: 4px;
+  padding: 0 6px;
+  min-height: 44px;
 }
 
 .text-btn.danger {
@@ -469,9 +500,10 @@ button:active {
 
 .queue-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
+  gap: 8px 10px;
+  padding: 10px;
   border-radius: 12px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -490,7 +522,7 @@ button:active {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex: 1;
+  flex: 1 1 100%;
   min-width: 0;
   cursor: pointer;
 }
@@ -498,18 +530,20 @@ button:active {
 .queue-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
+  justify-content: flex-end;
+  gap: 6px;
   flex-shrink: 0;
+  width: 100%;
 }
 
 .mini-btn {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 44px;
+  height: 44px;
+  border-radius: 9px;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.05);
   color: var(--text);
-  font-size: 12px;
+  font-size: 14px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -554,6 +588,19 @@ button:active {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.settings-group-label {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #c4b5fd;
+  margin-top: 4px;
+}
+
+.settings-group-label:first-child {
+  margin-top: 0;
 }
 
 .toggle-row {
@@ -624,7 +671,9 @@ button:active {
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 2px;
+  min-height: 48px;
   background: none;
   border: none;
   color: var(--muted);

@@ -1,5 +1,5 @@
 import { classifyDirectMediaUrl, formatDuration, parseHttpUrl } from '../shared/media-utils.js';
-import { getActivePlaylist, getCurrentItem } from '../shared/queue-store.js';
+import { DEFAULT_PLAYLIST_ID, getActivePlaylist, getCurrentItem } from '../shared/queue-store.js';
 
 const RATES = [1.0, 1.5, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0];
 const FALLBACK_THUMB = '../../icons/icon-128.png';
@@ -53,6 +53,27 @@ const el = {
   btnClearAll: document.getElementById('btn-clear-all'),
   queueList: document.getElementById('queue-list'),
   queueEmpty: document.getElementById('queue-empty'),
+
+  createPlaylistForm: document.getElementById('create-playlist-form'),
+  newPlaylistName: document.getElementById('new-playlist-name'),
+  playlistsList: document.getElementById('playlists-list'),
+  historyList: document.getElementById('history-list'),
+  historyEmpty: document.getElementById('history-empty'),
+  btnClearHistory: document.getElementById('btn-clear-history'),
+
+  setBgFix: document.getElementById('set-bg-fix'),
+  setAutoAdvance: document.getElementById('set-auto-advance'),
+  setHijackGuard: document.getElementById('set-hijack-guard'),
+  setThumbBtns: document.getElementById('set-thumb-btns'),
+  setUpNextCountdown: document.getElementById('set-upnext-countdown'),
+  setFloatingPill: document.getElementById('set-floating-pill'),
+  setAutoRemove: document.getElementById('set-auto-remove'),
+  setResumePos: document.getElementById('set-resume-pos'),
+  setNativeDirect: document.getElementById('set-native-direct'),
+  btnExportJson: document.getElementById('btn-export-json'),
+  btnImportJson: document.getElementById('btn-import-json'),
+  inputImportJson: document.getElementById('input-import-json'),
+
   toast: document.getElementById('toast'),
 };
 
@@ -245,6 +266,171 @@ function syncControlsUI() {
   el.timeCur.textContent = formatDuration(curTime) || '0:00';
   el.timeDur.textContent = dur > 0 ? formatDuration(dur) : '--:--';
   el.btnPlay.textContent = isPlaying ? '⏸' : '▶';
+  el.btnPlay.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
+}
+
+function switchNavTab(name) {
+  document.querySelectorAll('.nav-btn').forEach((btn) => {
+    const active = btn.dataset.tab === name;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.tab-panel').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === `tab-${name}`);
+  });
+}
+
+function renderPlaylistsTab(state) {
+  if (!el.playlistsList) return;
+  el.playlistsList.textContent = '';
+  for (const pl of state.playlists) {
+    const li = document.createElement('li');
+    li.className = 'playlist-row';
+    if (pl.id === state.activePlaylistId) li.classList.add('active');
+
+    const info = document.createElement('div');
+    info.className = 'meta';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = pl.name;
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = `${pl.items.length} item${pl.items.length === 1 ? '' : 's'}${
+      pl.id === state.activePlaylistId ? ' • Active' : ''
+    }`;
+    info.append(title, sub);
+
+    li.addEventListener('click', async () => {
+      const res = await sendMsg({ type: 'SWITCH_PLAYLIST', playlistId: pl.id }).catch(() => null);
+      if (res?.state) {
+        render(res.state);
+        switchNavTab('queue');
+        showToast(`Switched to ${pl.name}`);
+      } else {
+        showToast('Could not switch playlist');
+      }
+    });
+
+    li.appendChild(info);
+
+    if (pl.id !== DEFAULT_PLAYLIST_ID) {
+      const del = document.createElement('button');
+      del.className = 'mini-btn danger';
+      del.title = 'Delete Playlist';
+      del.textContent = '✕';
+      del.setAttribute('aria-label', `Delete playlist ${pl.name}`);
+      del.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!window.confirm(`Delete playlist "${pl.name}" and all its items?`)) return;
+        const res = await sendMsg({ type: 'DELETE_PLAYLIST', playlistId: pl.id }).catch(() => null);
+        if (res?.state) {
+          render(res.state);
+          showToast('Playlist deleted');
+        } else {
+          showToast('Could not delete playlist');
+        }
+      });
+      li.appendChild(del);
+    }
+
+    el.playlistsList.appendChild(li);
+  }
+}
+
+function renderHistoryTab(state) {
+  if (!el.historyList) return;
+  el.historyList.textContent = '';
+  const history = Array.isArray(state.history) ? state.history : [];
+  el.historyEmpty.classList.toggle('hidden', history.length > 0);
+
+  for (const item of history) {
+    const li = document.createElement('li');
+    li.className = 'queue-item';
+
+    const main = document.createElement('div');
+    main.className = 'queue-main';
+    const thumb = document.createElement('img');
+    thumb.className = 'thumb';
+    thumb.alt = '';
+    setImgSafe(thumb, item.thumbnail);
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = item.title;
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = item.author || item.domain;
+    meta.append(title, sub);
+    main.append(thumb, meta);
+
+    main.addEventListener('click', async () => {
+      const res = await sendMsg({ type: 'PLAY_NOW', item }).catch(() => null);
+      if (res?.state) {
+        render(res.state);
+        switchNavTab('queue');
+      } else {
+        showToast('Could not play item');
+      }
+    });
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const nextBtn = document.createElement('button');
+    nextBtn.className = 'mini-btn';
+    nextBtn.title = 'Play Next';
+    nextBtn.textContent = '⏭';
+    nextBtn.setAttribute('aria-label', `Play ${item.title} next`);
+    nextBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const res = await sendMsg({ type: 'PLAY_NEXT', item }).catch(() => null);
+      if (res?.state) {
+        render(res.state);
+        showToast('Queued to Play Next');
+      } else {
+        showToast('Could not queue item');
+      }
+    });
+    const addBtn = document.createElement('button');
+    addBtn.className = 'mini-btn';
+    addBtn.title = 'Add to Queue';
+    addBtn.textContent = '+';
+    addBtn.setAttribute('aria-label', `Add ${item.title} to queue`);
+    addBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const res = await sendMsg({ type: 'ADD_TO_QUEUE', item }).catch(() => null);
+      if (res?.state) {
+        render(res.state);
+        showToast('Added to Queue');
+      } else {
+        showToast('Could not add item');
+      }
+    });
+    actions.append(nextBtn, addBtn);
+    li.append(main, actions);
+    el.historyList.appendChild(li);
+  }
+}
+
+function renderSettings(state) {
+  if (!el.setBgFix) return;
+  const s = state.settings || {};
+  el.setBgFix.checked = Boolean(s.backgroundPlayFix);
+  el.setAutoAdvance.checked = Boolean(s.autoAdvance);
+  el.setHijackGuard.checked = Boolean(s.hijackGuard);
+  el.setThumbBtns.checked = Boolean(s.showThumbnailButtons);
+  el.setUpNextCountdown.checked = Boolean(s.upNextCountdown);
+  el.setFloatingPill.checked = Boolean(s.showFloatingPill);
+  el.setAutoRemove.checked = Boolean(s.autoRemovePlayed);
+  el.setResumePos.checked = Boolean(s.resumePosition);
+  el.setNativeDirect.checked = Boolean(s.preferNativePlayerForDirectMedia);
+}
+
+function renderSecondaryPanels(state) {
+  renderPlaylistsTab(state);
+  renderHistoryTab(state);
+  renderSettings(state);
 }
 
 function render(state) {
@@ -261,15 +447,15 @@ function render(state) {
     el.playlistSelect.appendChild(opt);
   }
 
-  // Stage info + Media Tab jump targets
+  // Stage info + Media Tab jump targets (only when a real media tab is bound)
   const current = getCurrentItem(state);
   const pl = getActivePlaylist(state);
-  const canOpenMediaTab = Boolean(state.playerTabId) || Boolean(current) || pl.items.length > 0;
-  const showMediaTabButton = canOpenMediaTab && !activeMediaEl;
+  const showMediaTabButton = Boolean(state.playerTabId) && !activeMediaEl;
 
   if (el.btnMediaTabTop) {
     el.btnMediaTabTop.classList.toggle('hidden', !showMediaTabButton);
     el.btnMediaTabTop.textContent = state.playback.isPlaying ? '▶ Media Tab' : 'Media Tab ↗';
+    el.btnMediaTabTop.setAttribute('aria-label', 'Switch to the tab playing your media');
   }
 
   if (current) {
@@ -342,6 +528,7 @@ function render(state) {
       up.className = 'mini-btn';
       up.textContent = '▲';
       up.title = 'Move Up';
+      up.setAttribute('aria-label', `Move ${item.title} up`);
       up.addEventListener('click', async (e) => {
         e.stopPropagation();
         const res = await sendMsg({ type: 'MOVE_ITEM', fromIndex: index, toIndex: index - 1 });
@@ -355,6 +542,7 @@ function render(state) {
       down.className = 'mini-btn';
       down.textContent = '▼';
       down.title = 'Move Down';
+      down.setAttribute('aria-label', `Move ${item.title} down`);
       down.addEventListener('click', async (e) => {
         e.stopPropagation();
         const res = await sendMsg({ type: 'MOVE_ITEM', fromIndex: index, toIndex: index + 1 });
@@ -367,6 +555,7 @@ function render(state) {
     del.className = 'mini-btn danger';
     del.textContent = '✕';
     del.title = 'Remove';
+    del.setAttribute('aria-label', `Remove ${item.title} from queue`);
     del.addEventListener('click', async (e) => {
       e.stopPropagation();
       const res = await sendMsg({ type: 'REMOVE_ITEM', id: item.id });
@@ -377,15 +566,122 @@ function render(state) {
     li.append(main, actions);
     el.queueList.appendChild(li);
   });
+
+  renderSecondaryPanels(state);
 }
 
 // ============================================================================
 // Event Bindings
 // ============================================================================
+document.querySelectorAll('.nav-btn').forEach((btn) => {
+  btn.addEventListener('click', () => switchNavTab(btn.dataset.tab));
+});
+
 el.playlistSelect.addEventListener('change', async () => {
   const res = await sendMsg({ type: 'SWITCH_PLAYLIST', playlistId: el.playlistSelect.value });
   if (res?.state) render(res.state);
 });
+
+if (el.createPlaylistForm) {
+  el.createPlaylistForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = el.newPlaylistName.value.trim();
+    if (!name) return;
+    const res = await sendMsg({ type: 'CREATE_PLAYLIST', name }).catch(() => null);
+    if (res?.ok && res.state) {
+      el.newPlaylistName.value = '';
+      render(res.state);
+      showToast(`Created "${name}"`);
+    } else {
+      showToast('Could not create playlist');
+    }
+  });
+}
+
+const settingBindings = [
+  [el.setBgFix, 'backgroundPlayFix'],
+  [el.setAutoAdvance, 'autoAdvance'],
+  [el.setHijackGuard, 'hijackGuard'],
+  [el.setThumbBtns, 'showThumbnailButtons'],
+  [el.setUpNextCountdown, 'upNextCountdown'],
+  [el.setFloatingPill, 'showFloatingPill'],
+  [el.setAutoRemove, 'autoRemovePlayed'],
+  [el.setResumePos, 'resumePosition'],
+  [el.setNativeDirect, 'preferNativePlayerForDirectMedia'],
+];
+for (const [checkbox, key] of settingBindings) {
+  if (!checkbox) continue;
+  checkbox.addEventListener('change', async () => {
+    const res = await sendMsg({
+      type: 'UPDATE_SETTINGS',
+      patch: { [key]: checkbox.checked },
+    }).catch(() => null);
+    if (res?.state) {
+      render(res.state);
+    } else {
+      showToast('Could not update setting');
+    }
+  });
+}
+
+if (el.btnClearHistory) {
+  el.btnClearHistory.addEventListener('click', async () => {
+    if (!window.confirm('Clear playback history?')) return;
+    const res = await sendMsg({ type: 'CLEAR_HISTORY' }).catch(() => null);
+    if (res?.state) {
+      render(res.state);
+      showToast('History cleared');
+    } else {
+      showToast('Could not clear history');
+    }
+  });
+}
+
+if (el.btnExportJson) {
+  el.btnExportJson.addEventListener('click', () => {
+    if (!currentState) return;
+    const blob = new Blob([JSON.stringify(currentState, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `speedqueue-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('Backup exported');
+  });
+}
+
+if (el.btnImportJson) {
+  el.btnImportJson.addEventListener('click', () => {
+    el.inputImportJson.click();
+  });
+}
+
+if (el.inputImportJson) {
+  el.inputImportJson.addEventListener('change', async () => {
+    const file = el.inputImportJson.files?.[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      showToast('Backup file too large (max 2 MB)');
+      el.inputImportJson.value = '';
+      return;
+    }
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      const res = await sendMsg({ type: 'IMPORT_STATE', data }).catch(() => null);
+      if (res?.ok && res.state) {
+        render(res.state);
+        showToast('Backup restored!');
+      } else {
+        showToast('Invalid backup file');
+      }
+    } catch {
+      showToast('Failed to read JSON file');
+    }
+    el.inputImportJson.value = '';
+  });
+}
 
 el.btnStartDirect.addEventListener('click', () => {
   activeMediaEl?.play().catch(() => {});
@@ -508,11 +804,13 @@ async function handleAddUrl(mode) {
   const res = await sendMsg({
     type: mode === 'next' ? 'PLAY_NEXT' : 'ADD_TO_QUEUE',
     item: { url: parsed },
-  });
+  }).catch(() => null);
   if (res?.ok && res.state) {
     el.addUrlInput.value = '';
     render(res.state);
     showToast(mode === 'next' ? 'Queued to Play Next!' : 'Added to Queue!');
+  } else {
+    showToast('Could not add URL to queue');
   }
 }
 
@@ -524,18 +822,23 @@ el.addUrlForm.addEventListener('submit', (e) => {
 el.btnAddNext.addEventListener('click', () => handleAddUrl('next'));
 
 el.btnClearPlayed.addEventListener('click', async () => {
-  const res = await sendMsg({ type: 'CLEAR_PLAYED' });
+  const res = await sendMsg({ type: 'CLEAR_PLAYED' }).catch(() => null);
   if (res?.state) {
     render(res.state);
     showToast(res.count > 0 ? `Cleared ${res.count} played` : 'No played items');
+  } else {
+    showToast('Could not clear played items');
   }
 });
 
 el.btnClearAll.addEventListener('click', async () => {
-  const res = await sendMsg({ type: 'CLEAR_QUEUE' });
+  if (!window.confirm('Clear the entire queue? Playlists will be kept.')) return;
+  const res = await sendMsg({ type: 'CLEAR_QUEUE' }).catch(() => null);
   if (res?.state) {
     render(res.state);
     showToast('Queue cleared');
+  } else {
+    showToast('Could not clear queue');
   }
 });
 

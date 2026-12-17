@@ -101,6 +101,9 @@ function filterQueuedUrlsForSite(items, tabUrl) {
 
 // Serialize storage read-modify-write operations to prevent concurrent races.
 let stateLock = Promise.resolve();
+// Throttle progress-only storage writes (content scripts report every 3s).
+let lastProgressPersistAt = 0;
+let lastProgressPersistKey = '';
 
 function withStateLock(fn) {
   const run = stateLock.then(fn, fn);
@@ -765,13 +768,11 @@ browser.runtime.onMessage.addListener((message, sender) => {
           await browser.tabs.update(existing.id, { active: true });
           return { ok: true };
         }
-        if (candidate && !existing) state.playerTabId = null;
-        const current = getCurrentItem(state) || selectItem(state, { index: 0 });
-        if (current) {
-          await openOrNavigatePlayerTab(state, current, { focusTab: true });
+        if (candidate && !existing) {
+          state.playerTabId = null;
           await saveState(state);
-          return { ok: true };
         }
+        // Never start playback implicitly just from tapping "Media Tab".
         return { ok: false, error: 'No playing media tab' };
       }
 
@@ -802,13 +803,25 @@ browser.runtime.onMessage.addListener((message, sender) => {
         const beforeMeta = current
           ? `${current.title}\u0000${current.author}\u0000${current.thumbnail}`
           : '';
+        const wasPlaying = state.playback.isPlaying;
         updatePlaybackProgress(state, progress);
         const afterMeta = current
           ? `${current.title}\u0000${current.author}\u0000${current.thumbnail}`
           : '';
 
-        // Persist progress every tick, but avoid a full DOM-rebuilding broadcast to all tabs.
-        await browser.storage.local.set({ [STORAGE_KEY]: state });
+        // Persist progress periodically / on state transitions instead of every 3s tick.
+        const now = Date.now();
+        const persistKey = `${state.currentItemId}:${state.playback.isPlaying}`;
+        const shouldPersist =
+          beforeMeta !== afterMeta ||
+          progress.isPlaying !== wasPlaying ||
+          persistKey !== lastProgressPersistKey ||
+          now - lastProgressPersistAt >= 15000;
+        if (shouldPersist) {
+          await browser.storage.local.set({ [STORAGE_KEY]: state });
+          lastProgressPersistAt = now;
+          lastProgressPersistKey = persistKey;
+        }
         if (beforeMeta !== afterMeta) {
           broadcastState(state);
         } else {

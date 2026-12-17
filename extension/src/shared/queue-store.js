@@ -52,7 +52,7 @@ export function createInitialState() {
     playlists: [
       {
         id: DEFAULT_PLAYLIST_ID,
-        name: 'Up Next',
+        name: 'Queue',
         createdAt: Date.now(),
         items: [],
       },
@@ -239,8 +239,9 @@ export function getCurrentItem(state) {
 export function getRemainingCount(state) {
   const pl = getActivePlaylist(state);
   if (!pl || pl.items.length === 0) return 0;
+  // Number of items still upcoming (excludes the currently playing item).
   if (state.currentIndex < 0) return pl.items.length;
-  return Math.max(0, pl.items.length - state.currentIndex);
+  return Math.max(0, pl.items.length - state.currentIndex - 1);
 }
 
 function syncCurrentPointers(state, preferredId = null) {
