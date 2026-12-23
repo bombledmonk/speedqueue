@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "SpeedQueue — Play Next Queue & Speed Control",
   "short_name": "SpeedQueue",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Queue videos, audio, and podcasts from any site with one-tap 2×–4× speed, YouTube-style Up Next autoplay, and background playback.",
   "homepage_url": "https://github.com/bombledmonk/speedqueue",
   "icons": {

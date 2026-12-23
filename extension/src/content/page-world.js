@@ -660,10 +660,11 @@
     if (!AudioCtx) return null;
     if (!audioCtx || audioCtx.state === 'closed') audioCtx = new AudioCtx();
     // Once connected, the video is only audible through this context, so make sure it really
-    // runs before handing the sound over.
+    // runs before handing the sound over. Usually instant, but right when a video starts the
+    // phone may still be waking its speaker or a Bluetooth headset, which can take seconds.
     await Promise.race([
       audioCtx.resume().catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 1500)),
+      new Promise((resolve) => setTimeout(resolve, 8000)),
     ]);
     if (audioCtx.state !== 'running') return null;
     if (boostGraphs.has(el)) return boostGraphs.get(el);

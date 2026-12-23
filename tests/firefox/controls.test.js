@@ -40,6 +40,8 @@ async function land(letter) {
 
 /** Loudness and pitch of what reaches the speakers, once it has settled. */
 async function heard() {
+  // Sound hardware can be slow to wake up (as on the CI machine)
+  await waitFor(() => tab.eval(() => Boolean(window.__tap)), { label: 'the boost to take hold' });
   await sleep(900);
   return tab.eval(() => window.__measure());
 }
@@ -181,7 +183,6 @@ describe('Shorts and reels', () => {
     await tab.clickShadow(SHORT, '#nq-speed');
     await waitFor(async () => (await label(SHORT, '#nq-short')) === '2×', { label: 'speed on the button' });
     await drag(200);
-    await waitFor(async () => /%/.test(await label(SHORT, '#nq-short')), { label: 'boost on' });
     assert.ok((await heard()).rms > normal * 1.6);
     await tab.screenshot('test-output/mock-shorts.png');
 
@@ -228,7 +229,6 @@ describe('Shorts and reels', () => {
     assert.equal(await label(SHORT, '#nq-short'), '1×');
     await openPanel();
     await drag(200);
-    await waitFor(async () => /%/.test(await label(SHORT, '#nq-short')), { label: 'boost on again' });
     const second = await heard();
     assert.ok(second.rms > normal * 1.6 && second.rms < normal * 2.4, `${second.rms / normal}`);
   });

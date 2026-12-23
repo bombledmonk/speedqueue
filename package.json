@@ -1,6 +1,6 @@
 {
   "name": "speedqueue",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Universal Play Next media queue, YouTube-style Up Next autoplay, background playback, and one-tap 2x-4x speed control for web browsers.",
   "repository": {
     "type": "git",
