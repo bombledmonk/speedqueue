@@ -1,5 +1,5 @@
 import { formatDuration, parseHttpUrl } from '../shared/media-utils.js';
-import { DEFAULT_PLAYLIST_ID, getActivePlaylist, getCurrentItem } from '../shared/queue-store.js';
+import { DEFAULT_PLAYLIST_ID, getActivePlaylist, getCurrentItem, peekNextItem } from '../shared/queue-store.js';
 
 const RATES = [1.0, 1.5, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0];
 const FALLBACK_THUMB = '../../icons/icon-96.png';
@@ -34,6 +34,7 @@ const el = {
   npThumb: document.getElementById('np-thumb'),
   npTitle: document.getElementById('np-title'),
   npAuthor: document.getElementById('np-author'),
+  npEyebrow: document.getElementById('np-eyebrow'),
   btnFocusTab: document.getElementById('btn-focus-tab'),
   npSeek: document.getElementById('np-seek'),
   npTimeCur: document.getElementById('np-time-cur'),
@@ -67,6 +68,7 @@ const el = {
   setThumbBtns: document.getElementById('set-thumb-btns'),
   setUpNextCountdown: document.getElementById('set-upnext-countdown'),
   setFloatingPill: document.getElementById('set-floating-pill'),
+  setPageControls: document.getElementById('set-page-controls'),
   setAutoRemove: document.getElementById('set-auto-remove'),
   setResumePos: document.getElementById('set-resume-pos'),
   setNativeDirect: document.getElementById('set-native-direct'),
@@ -137,8 +139,24 @@ function renderActiveTabCard() {
   el.pageDomain.textContent = `${activeTabMedia.author || hostname}${dur}`;
 }
 
-function renderNowPlaying(state) {
+/** What is actually playing: usually the queue's current item, but not always. */
+function getNowPlaying(state) {
   const current = getCurrentItem(state);
+  const detour = state.playback.detour;
+  if (!detour) return { item: current, inQueue: true };
+  return {
+    item: { ...detour, title: detour.title || 'Video', duration: state.playback.duration || 0 },
+    inQueue: false,
+  };
+}
+
+function getUpNextId(state) {
+  const url = state.playback.detour?.url || getCurrentItem(state)?.url || '';
+  return peekNextItem(state, url)?.id || null;
+}
+
+function renderNowPlaying(state) {
+  const { item: current, inQueue } = getNowPlaying(state);
   if (!current) {
     el.npEmpty.classList.remove('hidden');
     el.npActive.classList.add('hidden');
@@ -149,7 +167,8 @@ function renderNowPlaying(state) {
 
   setImgSafe(el.npThumb, current.thumbnail);
   el.npTitle.textContent = current.title;
-  el.npAuthor.textContent = current.author || current.domain;
+  el.npAuthor.textContent = current.author || current.domain || '';
+  el.npEyebrow.textContent = inQueue ? 'NOW PLAYING' : 'NOW PLAYING (NOT IN QUEUE)';
 
   const duration = Math.max(state.playback.duration || current.duration || 0, 0);
   const currentTime = Math.min(state.playback.currentTime || 0, duration || state.playback.currentTime || 0);
@@ -186,6 +205,7 @@ function renderNowPlaying(state) {
 
 function renderQueueList(state) {
   const pl = getActivePlaylist(state);
+  const upNextId = getUpNextId(state);
   el.queueHeading.textContent = `${pl.name} (${pl.items.length})`;
   el.queueList.textContent = '';
 
@@ -224,7 +244,8 @@ function renderQueueList(state) {
     sub.className = 'item-sub';
     const dur = item.duration ? ` • ${formatDuration(item.duration)}` : '';
     const resStr = item.resumeTime > 5 ? ` • Resume ${formatDuration(item.resumeTime)}` : '';
-    sub.textContent = `${item.author || item.domain}${dur}${resStr}`;
+    const upNext = item.id === upNextId ? 'Up next • ' : '';
+    sub.textContent = `${upNext}${item.author || item.domain}${dur}${resStr}`;
 
     meta.append(title, sub);
     main.append(thumb, meta);
@@ -413,6 +434,8 @@ function renderSettings(state) {
   el.setThumbBtns.checked = Boolean(s.showThumbnailButtons);
   el.setUpNextCountdown.checked = Boolean(s.upNextCountdown);
   el.setFloatingPill.checked = Boolean(s.showFloatingPill);
+  el.setPageControls.checked = s.controlsPlacement !== 'floating';
+  el.setPageControls.disabled = !s.showFloatingPill;
   el.setAutoRemove.checked = Boolean(s.autoRemovePlayed);
   el.setResumePos.checked = Boolean(s.resumePosition);
   el.setNativeDirect.checked = Boolean(s.preferNativePlayerForDirectMedia);
@@ -674,16 +697,17 @@ const settingBindings = [
   [el.setThumbBtns, 'showThumbnailButtons'],
   [el.setUpNextCountdown, 'upNextCountdown'],
   [el.setFloatingPill, 'showFloatingPill'],
+  [el.setPageControls, 'controlsPlacement', 'page', 'floating'],
   [el.setAutoRemove, 'autoRemovePlayed'],
   [el.setResumePos, 'resumePosition'],
   [el.setNativeDirect, 'preferNativePlayerForDirectMedia'],
 ];
 
-for (const [checkbox, key] of settingBindings) {
+for (const [checkbox, key, onValue = true, offValue = false] of settingBindings) {
   checkbox.addEventListener('change', async () => {
     const res = await sendMsg({
       type: 'UPDATE_SETTINGS',
-      patch: { [key]: checkbox.checked },
+      patch: { [key]: checkbox.checked ? onValue : offValue },
     });
     if (res?.state) renderAll(res.state);
   });

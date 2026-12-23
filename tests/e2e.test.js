@@ -42,13 +42,19 @@ const PAGE_WORLD_SRC = fs.readFileSync(path.join(EXT_DIR, 'src/content/page-worl
 const MEDIA_BRIDGE_SRC = fs.readFileSync(path.join(EXT_DIR, 'src/content/media-bridge.js'), 'utf8');
 
 function findBrowserExecutable() {
+  const shells = path.join(process.env.LOCALAPPDATA || '', 'ms-playwright');
   const candidates = [
+    process.env.CHROME_BIN,
+    ...(process.env.LOCALAPPDATA && fs.existsSync(shells) ? fs.readdirSync(shells) : [])
+      .filter((d) => d.startsWith('chromium_headless_shell'))
+      .map((d) => path.join(shells, d, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe')),
+    '/usr/bin/google-chrome',
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
   ];
   for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
+    if (p && fs.existsSync(p)) return p;
   }
   return null;
 }
@@ -222,6 +228,7 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
         return {
           ok: true,
           isPlayerTab: state.playerTabId === 1,
+          isBoundTab: state.playerTabId === 1,
           shouldAutoplay: state.playerTabId === 1 && state.playback.isPlaying,
           inQueue: false,
           queuedCanonicalUrls: pl.items.map((i) => i.canonicalUrl),
@@ -256,9 +263,10 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
         const moved = moveItem(state, msg.fromIndex, msg.toIndex);
         return { ok: moved, state };
       }
+      case 'CAN_ADVANCE':
+        return { ok: true, allowed: true, nextItem: peekNextItem(state, msg.url), sleepAtEnd: false };
       case 'NEXT_TRACK': {
-        if (msg.adoptSenderTab) state.playerTabId = 1;
-        const res = advanceNext(state, { auto: Boolean(msg.auto) });
+        const res = advanceNext(state, { auto: Boolean(msg.auto), pageUrl: msg.currentUrl });
         return { ok: true, advanced: Boolean(res.item), ...res, state };
       }
       case 'UPDATE_SETTINGS': {
@@ -289,6 +297,8 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
   // =========================================================================
   await t.test('m.youtube.com harness: stacking, 48x48 +, recycling, 2x..4x speed, ad guard, countdown, screen-off SPA', async () => {
     state = createInitialState();
+    // The controls built into the page are covered by tests/firefox; this is the floating version.
+    updateSettings(state, { controlsPlacement: 'floating' });
     dispatchedMessages.length = 0;
 
     const context = await browser.newContext({
@@ -525,7 +535,8 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
       const host = document.getElementById('nextqueue-floating-pill-host');
       return Boolean(host) && host.shadowRoot === null;
     });
-    assert.equal(pillShadowClosed, true, 'Floating pill uses closed Shadow DOM');
+    assert.equal(pillShadowClosed, true, 'Floating controls use closed Shadow DOM');
+    await clickClosedShadowId(page, pillHost, 'nq-dot');
 
     // Synthetic (untrusted) .click() on the pill must be ignored
     const rateBeforeUntrusted = await page.evaluate(() => window.__vidState.playbackRate);
@@ -587,7 +598,7 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
       const r = btn.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2, label: btn.textContent };
     });
-    assert.match(queueBtnPoint.label, /Queue/);
+    assert.match(queueBtnPoint.label, /Up next/);
     await page.mouse.move(queueBtnPoint.x, queueBtnPoint.y);
     await page.mouse.down();
     // Mid-tap background sync that would have rebuilt the old pill DOM
@@ -724,9 +735,12 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
     );
 
     // 7. Real video nearing end -> "UP NEXT IN 5s" banner appears -> hijacks cleanly ONCE without pausing
-    const countdownCheck = await page.evaluate(() => {
+    const countdownCheck = await page.evaluate(async () => {
       const video = document.getElementById('main-video');
       window.__vidState.duration = 120;
+      window.__vidState.currentTime = 113; // asks the background whether the queue may continue
+      video.dispatchEvent(new Event('timeupdate'));
+      await new Promise((r) => setTimeout(r, 200));
       window.__vidState.currentTime = 115.5; // 4.5s left
       video.dispatchEvent(new Event('timeupdate'));
       const host = document.getElementById('nextqueue-upnext-countdown');
@@ -802,13 +816,13 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
     );
     assert.match(screenOffRes.newHref, /videoTwo222/, 'URL updated cleanly to next video');
 
-    // 9. Non-player pill: main Queue button always opens SpeedQueue; separate + Page adds current page
+    // 9. A tab the queue does not play in: the queue button opens the queue, + Queue adds the video
     await page.evaluate(
       (msg) => window.__dispatchBgMessage(msg),
       {
         type: 'NEXTQUEUE_TAB_SYNC',
         isPlayerTab: false,
-        queuedCanonicalUrls: getActivePlaylist(state).items.map((i) => i.canonicalUrl),
+        queuedCanonicalUrls: [],
         remainingCount: getRemainingCount(state),
         hasPrev: true,
         nextItem: null,
@@ -824,15 +838,15 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
       const q = root.getElementById('nq-queue');
       return {
         addLabel: add.textContent,
-        addShown: add.style.display !== 'none',
-        queueLabel: q.firstElementChild?.textContent || '',
-        queueShown: q.style.display !== 'none',
+        addShown: add.getClientRects().length > 0,
+        queueLabel: q.textContent,
+        queueShown: q.getClientRects().length > 0,
       };
     });
-    assert.equal(nonPlayerPill.addShown, true, 'Non-player pill shows a separate + Page add control');
-    assert.match(nonPlayerPill.addLabel, /^(?:\+ Page|✓ Page)$/);
-    assert.equal(nonPlayerPill.queueShown, true, 'Non-player pill always shows the main Queue button');
-    assert.equal(nonPlayerPill.queueLabel, 'Queue');
+    assert.equal(nonPlayerPill.addShown, true, 'Other tabs offer to add the video');
+    assert.match(nonPlayerPill.addLabel, /^\+ Queue$/);
+    assert.equal(nonPlayerPill.queueShown, true, 'Other tabs still have a way to the queue');
+    assert.match(nonPlayerPill.queueLabel, /queue/i);
 
     const openCallsBefore = dispatchedMessages.filter((m) => m.type === 'OPEN_FULL_PLAYER').length;
     const itemsBeforeQueueClick = getActivePlaylist(state).items.length;
@@ -855,7 +869,7 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
     assert.equal(
       dispatchedMessages.filter((m) => m.type === 'ADD_TO_QUEUE').length,
       addCallsBefore + 1,
-      '+ Page adds the current page to the queue',
+      '+ Queue adds the current video',
     );
 
     assert.deepEqual(pageErrors, [], 'Zero uncaught page errors');
@@ -884,6 +898,7 @@ test('E2E Mobile Browser Suite: UI, Stacking, Speed, Ads, Transitions & Screen-O
           onMessage: { addListener: () => {} },
           getURL: (p) => p,
         },
+        tabs: { getCurrent: async () => ({ id: 2 }) },
         permissions: {
           contains: async () => true,
           request: async () => true,

@@ -8,7 +8,8 @@
  *    - Automatically advances to your next queued video in the same tab before site autoplay hijacks.
  * 3. (3A) One-Tap `2×` speed toggle + `+` faster stepper (2×, 2.25×, 2.5×, 3×, 3.5×, 4×)
  *    - Enforced against site resets and synced across queued videos.
- * 4. Background Play Fix coordination + Lock-Screen MediaSession Next/Prev relay.
+ * 4. Volume boost for the current video only, with YouTube's loudness data for "match normal"
+ * 5. Background Play Fix coordination + Lock-Screen MediaSession Next/Prev relay.
  */
 
 (function initNextQueueMediaBridge() {
@@ -25,7 +26,6 @@
 
   const CHANNEL = '__nextqueue_bridge_v1__';
   const DIRECT_MEDIA_RE = /\.(mp3|m4a|ogg|oga|opus|wav|flac|aac|weba|mp4|m4v|webm|ogv|mov|mkv)(\?|#|$)/i;
-  const KNOWN_MEDIA_HOST_RE = /(^|\.)(youtube\.com|youtu\.be|vimeo\.com|soundcloud\.com|bandcamp\.com|dailymotion\.com|twitch\.tv|mixcloud\.com|rumble\.com|odysee\.com|tiktok\.com|archive\.org)$/i;
   const FAST_SPEEDS = [2.0, 2.25, 2.5, 3.0, 3.5, 4.0];
 
   function isHostOrSubdomain(host, domain) {
@@ -62,6 +62,7 @@
     backgroundPlayFix: true,
     autoAdvance: true,
     showFloatingPill: true,
+    controlsPlacement: 'page',
     showThumbnailButtons: true,
     upNextCountdown: true,
     playbackRate: 1.0,
@@ -82,11 +83,14 @@
   let autoplayStartedForUrl = '';
   let progressInterval = null;
   const pendingSpaRequests = new Map();
-  let pillDismissedForUrl = '';
-  let pillCollapsed = false;
+  let pillCollapsed = true;
+  let isBoundTab = false; // the queue plays in this tab, whatever it is showing right now
+  let sleepAtEnd = false;
+  let urlSince = Date.now(); // when we arrived at the current URL
+  let playerInfo = null; // latest { videoId, title, author, loudnessDb, playability } from the player
+  let advanceCheck = null; // { url, at, allowed } answer to "may this tab continue the queue?"
+  let announcedUrl = ''; // last URL we told the background is playing here
 
-  let pillHost = null;
-  let pillShadow = null;
   let countdownHost = null;
   let countdownShadow = null;
   let countdownVisible = false;
@@ -94,7 +98,6 @@
   let thumbToastHost = null;
   let thumbToastShadow = null;
   let thumbToastTimer = null;
-  let pillToastTimer = null;
   let thumbScanTimer = null;
 
   // -------------------------------------------------------------------------
@@ -185,7 +188,49 @@
     }
   }
 
+  function isShortsPage() {
+    return /^\/shorts\//.test(location.pathname);
+  }
+
+  function isMiniplayerOpen() {
+    return Boolean(document.querySelector('ytd-app[miniplayer-is-active], ytd-miniplayer[active]'));
+  }
+
+  /**
+   * URL of the media this tab is on. Same as the address bar, except in YouTube's desktop
+   * miniplayer, where a video keeps playing while you browse other pages.
+   */
+  function getMediaUrl() {
+    if (isYouTubeHost(location.hostname) && !extractYouTubeId(location.href) && isMiniplayerOpen()) {
+      if (playerInfo?.videoId) return `https://m.youtube.com/watch?v=${playerInfo.videoId}`;
+    }
+    return location.href;
+  }
+
+  /**
+   * Is this something the user chose to watch, so that the queue should continue after it?
+   *
+   * Everything else must never start the queue: muted previews that play while scrolling a feed
+   * (on mobile YouTube those run in the very same player as real videos), Shorts, looping
+   * background clips, and short muted ads on news sites.
+   */
+  function isDeliberateMedia(mediaEl) {
+    if (!mediaEl) return false;
+    if (isPlayerTab) return true;
+    if (isYouTubeHost(location.hostname)) {
+      return Boolean(extractYouTubeId(getMediaUrl())) && !isShortsPage();
+    }
+    if (mediaEl.loop || mediaEl.muted || mediaEl.volume === 0) return false;
+    return Number.isFinite(mediaEl.duration) && mediaEl.duration >= 30;
+  }
+
   function findPrimaryMediaElement() {
+    if (isYouTubeHost(location.hostname)) {
+      // Off a video page, whatever is playing is a feed preview. Leave it alone entirely.
+      if (!extractYouTubeId(location.href) && !isMiniplayerOpen()) return null;
+      const main = document.querySelector('#movie_player video, .html5-video-player video');
+      if (main && (main.currentSrc || main.src || main.readyState > 0)) return main;
+    }
     const candidates = Array.from(document.querySelectorAll('video, audio')).filter((el) => {
       if (el.tagName === 'AUDIO') return Boolean(el.currentSrc || el.src || el.querySelector('source'));
       const rect = el.getBoundingClientRect();
@@ -219,16 +264,21 @@
 
   function extractPageMediaMetadata() {
     const mediaEl = findPrimaryMediaElement();
-    const msMeta = navigator.mediaSession?.metadata;
-    const ytId = extractYouTubeId(location.href);
+    const url = getMediaUrl();
+    const ytId = extractYouTubeId(url);
+    // After an in-page switch, YouTube's page metadata lags behind the video for a while (and
+    // og: tags never update at all). Only the player itself says reliably what is on, so for
+    // YouTube nothing else is trusted until the page has settled.
+    const info = getCurrentPlayerInfo();
+    const isYouTube = isYouTubeHost(location.hostname);
+    const settled = !isYouTube || Boolean(info) || Date.now() - urlSince > 4000;
+    const msMeta = isYouTube ? null : navigator.mediaSession?.metadata;
 
-    let title =
+    let title = isYouTube ? info?.title || (settled ? document.title : '') :
       msMeta?.title ||
       getMetaContent([
         'meta[property="og:title"]',
         'meta[name="twitter:title"]',
-        'h1.slim-video-information-title',
-        'ytd-watch-metadata h1',
       ]) ||
       document.title;
 
@@ -236,24 +286,19 @@
       .replace(/^\(\d+\+?\)\s+/, '')
       .replace(/\s*[-|–—]\s*(YouTube|YouTube Music|Vimeo|SoundCloud|Dailymotion|Twitch)$/i, '')
       .trim();
+    if (isYouTube && /^YouTube( Music)?$/i.test(title)) title = ''; // page not filled in yet
 
-    const author =
-      msMeta?.artist ||
-      getMetaContent([
-        'meta[name="author"]',
-        'link[itemprop="name"]',
-        '.slim-owner-channel-name',
-        'ytd-channel-name a',
-      ]) ||
-      getDomain();
+    const author = isYouTube
+      ? info?.author || ''
+      : msMeta?.artist || getMetaContent(['meta[name="author"]', 'link[itemprop="name"]']) || getDomain();
 
-    let thumbnail =
-      (Array.isArray(msMeta?.artwork) && msMeta.artwork.length > 0
-        ? msMeta.artwork[msMeta.artwork.length - 1]?.src
-        : '') ||
-      getMetaContent(['meta[property="og:image"]', 'meta[name="twitter:image"]']) ||
-      (mediaEl?.tagName === 'VIDEO' ? mediaEl.poster : '') ||
-      (ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : '');
+    let thumbnail = ytId
+      ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`
+      : (Array.isArray(msMeta?.artwork) && msMeta.artwork.length > 0
+          ? msMeta.artwork[msMeta.artwork.length - 1]?.src
+          : '') ||
+        getMetaContent(['meta[property="og:image"]', 'meta[name="twitter:image"]']) ||
+        (mediaEl?.tagName === 'VIDEO' ? mediaEl.poster : '');
 
     if (thumbnail && !/^https?:\/\//i.test(thumbnail)) {
       try {
@@ -280,13 +325,11 @@
         ? 'audio'
         : 'page';
 
-    const hasMediaElement = Boolean(
-      mediaEl || ytId || DIRECT_MEDIA_RE.test(location.href) || KNOWN_MEDIA_HOST_RE.test(location.hostname),
-    );
+    const hasMediaElement = Boolean(mediaEl || ytId || DIRECT_MEDIA_RE.test(location.href));
 
     return {
-      url: location.href,
-      title: title || document.title || getDomain(),
+      url,
+      title: title || (isYouTube ? '' : document.title || getDomain()),
       author,
       thumbnail,
       duration,
@@ -294,6 +337,17 @@
       directMediaUrl,
       hasMediaElement,
     };
+  }
+
+  function requestPlayerInfo() {
+    if (isYouTubeHost(location.hostname)) postToPage({ channel: CHANNEL, from: 'content', type: 'GET_INFO' });
+  }
+
+  /** What the player says about the current video, or null if it is still on a different one. */
+  function getCurrentPlayerInfo() {
+    const id = extractYouTubeId(location.href);
+    if (!playerInfo?.videoId) return null;
+    return !id || playerInfo.videoId === id ? playerInfo : null;
   }
 
   function syncPageWorldConfig() {
@@ -305,6 +359,7 @@
       // Scoped to pages that actually contain media (or the active player tab)
       backgroundPlayFix: Boolean(settings.backgroundPlayFix && (isPlayerTab || hasMediaNow)),
       isPlayerTab,
+      isBoundTab,
       hasNext: Boolean(nextItem),
       hasPrev,
     });
@@ -332,26 +387,19 @@
         .sendMessage({ type: 'SET_PLAYBACK_RATE', rate: clamped })
         .catch(() => {});
     }
-    renderFloatingPill();
+    renderControls();
   }
 
   function toggleTwoXSpeed() {
     const cur = primaryMedia ? primaryMedia.playbackRate : desiredRate;
     const next = cur >= 1.95 ? 1.0 : 2.0;
     applySpeedToMedia(primaryMedia, next, { persist: true });
-    showPillToast(next === 2.0 ? '2× Speed' : '1× Normal');
   }
 
   function stepFasterSpeed() {
     const cur = primaryMedia ? primaryMedia.playbackRate : desiredRate;
-    const next = FAST_SPEEDS.find((s) => s > cur + 0.05);
-    if (!next) {
-      applySpeedToMedia(primaryMedia, 4.0, { persist: true });
-      showPillToast('Max 4× Speed');
-      return;
-    }
+    const next = FAST_SPEEDS.find((s) => s > cur + 0.05) || 4.0;
     applySpeedToMedia(primaryMedia, next, { persist: true });
-    showPillToast(`${formatRateLabel(next)} Speed`);
   }
 
   // -------------------------------------------------------------------------
@@ -363,38 +411,97 @@
     if (player && (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting'))) {
       return true;
     }
-    return Boolean(
-      document.querySelector(
-        '.ytp-ad-player-overlay, .ytp-ad-player-overlay-layout, .ytp-ad-module .ytp-ad-text, .ytp-ad-preview-container',
-      ),
-    );
+    // Leftover (hidden) ad markup stays in the page after an ad; counting it used to block
+    // auto-advance for the rest of the video.
+    const overlay = document.querySelector('.ytp-ad-player-overlay, .ytp-ad-player-overlay-layout, .ytp-ad-preview-container');
+    return Boolean(overlay && overlay.getClientRects().length > 0);
   }
 
   function canAutoAdvanceHere() {
-    if (!settings.autoAdvance) return false;
-    if (!nextItem) return false;
+    if (!settings.autoAdvance && !sleepAtEnd) return false;
+    if (!nextItem && !sleepAtEnd) return false;
+    if (!isDeliberateMedia(primaryMedia)) return false;
     if (countdownCancelledForUrl === location.href) return false;
     if (Date.now() < transitionLockUntil) return false;
     if (isYouTubeAdPlaying()) return false;
+    if (advanceCheck?.url === location.href && !advanceCheck.allowed) return false;
     return true;
   }
 
-  function triggerAdvanceToQueue(auto = true) {
+  /**
+   * Near the end of a video, ask the background whether this tab should continue the queue. It
+   * checks whether another tab is playing right now, and gives a fresh answer for what is next.
+   */
+  async function refreshAdvanceCheck() {
+    const url = location.href;
+    if (advanceCheck?.url === url && Date.now() - advanceCheck.at < 4000) return;
+    advanceCheck = { url, at: Date.now(), allowed: advanceCheck?.url === url ? advanceCheck.allowed : false };
+    const res = await browser.runtime
+      .sendMessage({ type: 'CAN_ADVANCE', url: getMediaUrl() })
+      .catch(() => null);
+    if (location.href !== url) return;
+    // No answer at all (background still waking up): fall back to what we already know. The
+    // background decides again when the video ends anyway.
+    advanceCheck = { url, at: Date.now(), allowed: res?.ok ? Boolean(res.allowed || res.sleepAtEnd) : true };
+    if (res?.ok && res.allowed) {
+      nextItem = res.nextItem || null;
+      hasNext = Boolean(nextItem);
+      sleepAtEnd = Boolean(res.sleepAtEnd);
+      renderControls();
+    }
+    // Very short video, or the user jumped to the end: it finished while we were asking.
+    if (primaryMedia?.ended && canAutoAdvanceHere()) triggerAdvanceToQueue(true);
+  }
+
+  async function triggerAdvanceToQueue(auto = true) {
     if (auto && (endedFiredForUrl === location.href || Date.now() < transitionLockUntil)) return;
     if (auto && isYouTubeAdPlaying()) return;
-    endedFiredForUrl = location.href;
+    const fromUrl = location.href;
+    endedFiredForUrl = fromUrl;
     transitionLockUntil = Date.now() + 4500;
     hideUpNextCountdown();
-    // Keep background audio wake-lock alive across the transition gap when Android screen is off!
-    postToPage({ channel: CHANNEL, from: 'content', type: 'START_KEEPALIVE' });
+    if (auto && sleepAtEnd) {
+      // "Stop after this one": hold the site's own autoplay back too.
+      primaryMedia?.pause();
+    } else {
+      // Keep background audio wake-lock alive across the transition gap when Android screen is off!
+      postToPage({ channel: CHANNEL, from: 'content', type: 'START_KEEPALIVE' });
+    }
+    const res = await browser.runtime
+      .sendMessage({ type: 'NEXT_TRACK', auto, currentUrl: getMediaUrl() })
+      .catch(() => null);
+    if (location.href !== fromUrl) return;
+    if (!res?.ok) {
+      // Background was not reachable; let the 'ended' event or the ticker try again.
+      endedFiredForUrl = '';
+      transitionLockUntil = 0;
+    } else if (res.ignored) {
+      advanceCheck = { url: fromUrl, at: Date.now(), allowed: false };
+      transitionLockUntil = 0;
+      postToPage({ channel: CHANNEL, from: 'content', type: 'STOP_KEEPALIVE' });
+    }
+  }
+
+  /** Tell the background what the user started here, so the queue can follow them to this tab. */
+  function announcePlaying() {
+    if (!primaryMedia || primaryMedia.paused || isYouTubeAdPlaying()) return;
+    if (!isDeliberateMedia(primaryMedia) || announcedUrl === location.href) return;
+    if (isYouTubeHost(location.hostname) && !getCurrentPlayerInfo() && Date.now() - urlSince < 4000) {
+      requestPlayerInfo(); // its answer calls us again
+      return;
+    }
+    const url = location.href;
+    announcedUrl = url;
     browser.runtime
-      .sendMessage({
-        type: 'NEXT_TRACK',
-        auto,
-        adoptSenderTab: true,
-        currentUrl: location.href,
+      .sendMessage({ type: 'MEDIA_PLAYING', media: extractPageMediaMetadata() })
+      .then((res) => {
+        if (location.href !== url) return;
+        if (res?.ignored) announcedUrl = ''; // another tab was playing; try again on the next play
+        else refreshTabContext();
       })
-      .catch(() => {});
+      .catch(() => {
+        announcedUrl = '';
+      });
   }
 
   function ensureCountdownHost() {
@@ -719,6 +826,7 @@
     };
 
     const onPlay = () => {
+      handlePossibleNavigation();
       autoplayStartedForUrl = location.href;
       stopAutoplayLoop();
       removeTapToPlayOverlay();
@@ -729,13 +837,17 @@
         // Media is now playing on a non-player page: fetch scoped queue context (Up Next)
         refreshTabContext();
       }
+      requestPlayerInfo();
+      announcePlaying();
       reportProgressNow();
-      renderFloatingPill();
+      renderControls();
     };
+
+    const onVolumeChange = () => announcePlaying(); // unmuting makes it deliberate
 
     const onPause = () => {
       reportProgressNow();
-      renderFloatingPill();
+      renderControls();
     };
 
     const onLoadedMetadata = () => {
@@ -758,7 +870,7 @@
           // Ignore
         }
       }
-      renderFloatingPill();
+      renderControls();
     };
 
     const onTimeUpdate = () => {
@@ -770,15 +882,17 @@
       if (mediaEl.currentTime > 0.5 && mediaEl.currentTime < 4 && !mediaEl.paused) {
         if (transitionLockUntil > Date.now()) transitionLockUntil = 0;
       }
+      if (mediaEl.paused || mediaEl.seeking || !Number.isFinite(mediaEl.duration) || mediaEl.duration < 10) {
+        return;
+      }
+      // Wall-clock seconds left: at 2× the last 6 seconds of video pass in 3.
+      const remaining = (mediaEl.duration - mediaEl.currentTime) / Math.max(1, mediaEl.playbackRate || 1);
+      if (remaining <= 10 && isDeliberateMedia(mediaEl)) refreshAdvanceCheck();
       if (!canAutoAdvanceHere()) {
         if (countdownVisible) hideUpNextCountdown();
         return;
       }
-      if (mediaEl.paused || mediaEl.seeking || !Number.isFinite(mediaEl.duration) || mediaEl.duration < 10) {
-        return;
-      }
-      const remaining = mediaEl.duration - mediaEl.currentTime;
-      if (remaining <= 6.0 && remaining > 0.65) {
+      if (remaining <= 6.0 && remaining > 0.65 && !sleepAtEnd) {
         showOrUpdateUpNextCountdown(remaining);
       } else if (remaining > 6.5 && countdownVisible) {
         hideUpNextCountdown();
@@ -786,7 +900,7 @@
 
       // Hijack Guard: jump to our queue before YouTube's built-in Up Next redirects.
       // IMPORTANT: Do NOT call mediaEl.pause() here — pausing drops Android's screen-off audio wake-lock!
-      if (settings.hijackGuard && remaining <= 0.65) {
+      if ((settings.hijackGuard || sleepAtEnd) && remaining <= 0.65) {
         triggerAdvanceToQueue(true);
       }
     };
@@ -798,6 +912,10 @@
     mediaEl.addEventListener('canplay', onCanPlay);
     mediaEl.addEventListener('ratechange', onRateChange);
     mediaEl.addEventListener('timeupdate', onTimeUpdate);
+    mediaEl.addEventListener('playing', onPlay);
+    mediaEl.addEventListener('volumechange', onVolumeChange);
+    // The same element moved on to another video
+    mediaEl.addEventListener('loadstart', handlePossibleNavigation);
 
     mediaEl.__nqCleanup = () => {
       mediaEl.removeEventListener('ended', onEnded);
@@ -807,12 +925,17 @@
       mediaEl.removeEventListener('canplay', onCanPlay);
       mediaEl.removeEventListener('ratechange', onRateChange);
       mediaEl.removeEventListener('timeupdate', onTimeUpdate);
+      mediaEl.removeEventListener('playing', onPlay);
+      mediaEl.removeEventListener('volumechange', onVolumeChange);
+      mediaEl.removeEventListener('loadstart', handlePossibleNavigation);
     };
 
     applyMediaPreferences(mediaEl);
     syncPageWorldConfig();
     if (isPlayerTab && Date.now() < autoplayDeadline) attemptAutoplay(mediaEl);
-    renderFloatingPill();
+    // It may have started before we got here
+    announcePlaying();
+    renderControls();
   }
 
   function detachPrimaryMedia() {
@@ -824,12 +947,13 @@
   }
 
   function reportProgressNow() {
-    if (!isPlayerTab || !primaryMedia || isYouTubeAdPlaying()) return;
+    if (!isBoundTab || !primaryMedia || isYouTubeAdPlaying()) return;
     const meta = extractPageMediaMetadata();
     browser.runtime
       .sendMessage({
         type: 'REPORT_PROGRESS',
         progress: {
+          url: meta.url,
           currentTime: Number.isFinite(primaryMedia.currentTime) ? primaryMedia.currentTime : 0,
           duration: Number.isFinite(primaryMedia.duration) ? primaryMedia.duration : 0,
           isPlaying: !primaryMedia.paused && !primaryMedia.ended,
@@ -846,15 +970,31 @@
     progressInterval = window.setInterval(() => {
       const best = findPrimaryMediaElement();
       if (best && best !== primaryMedia) attachToMediaElement(best);
+      if (isPlayerTab) skipIfUnavailable();
       if (primaryMedia) {
         // Screen-off fallback: if timeupdate was throttled and media already ended, advance now!
         if (primaryMedia.ended && canAutoAdvanceHere()) {
           triggerAdvanceToQueue(true);
           return;
         }
-        if (isPlayerTab) reportProgressNow();
+        if (isBoundTab) reportProgressNow();
+        announcePlaying();
       }
     }, 3000);
+  }
+
+  /** A queued video that was removed or blocked would otherwise stall the queue forever. */
+  function skipIfUnavailable() {
+    const status = getCurrentPlayerInfo()?.playability;
+    if (!/^(ERROR|UNPLAYABLE)$/.test(status || '')) {
+      requestPlayerInfo();
+      return;
+    }
+    if (!settings.autoAdvance || !nextItem || Date.now() - urlSince < 5000) return;
+    // (an element without any video in it still counts as "not paused" once play() was called)
+    if (primaryMedia && !primaryMedia.paused && primaryMedia.readyState >= 2) return;
+    showThumbnailToast('Skipped a video that is not available');
+    triggerAdvanceToQueue(true);
   }
 
   function handlePlayerControl(action, value) {
@@ -894,7 +1034,7 @@
         break;
     }
     reportProgressNow();
-    renderFloatingPill();
+    renderControls();
   }
 
   // -------------------------------------------------------------------------
@@ -956,6 +1096,12 @@
       document.documentElement.appendChild(thumbToastHost);
     }
 
+    // Sit above the floating controls when they are open, not on top of them.
+    const panel = ui?.placement === 'floating' && !pillCollapsed ? ui.host.getBoundingClientRect() : null;
+    thumbToastHost.style.bottom = panel?.height
+      ? `${Math.round(window.innerHeight - panel.top + 10)}px`
+      : 'calc(72px + env(safe-area-inset-bottom, 0px))';
+
     thumbToastShadow.textContent = '';
     const style = document.createElement('style');
     style.textContent = `
@@ -970,12 +1116,16 @@
         font-family: system-ui, -apple-system, sans-serif;
         font-size: 13px; font-weight: 700;
         box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+        max-width: 100%; box-sizing: border-box;
+      }
+      .msg {
+        min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
       }
       button {
         border: none; border-radius: 999px;
         background: linear-gradient(135deg, #7c3aed, #ec4899);
         color: #fff; font-family: inherit; font-size: 12px; font-weight: 800;
-        padding: 5px 10px; cursor: pointer;
+        min-height: 36px; padding: 5px 12px; cursor: pointer; white-space: nowrap; flex: none;
       }
     `;
     const bar = document.createElement('div');
@@ -983,6 +1133,7 @@
     bar.setAttribute('role', 'status');
     bar.setAttribute('aria-live', 'polite');
     const txt = document.createElement('span');
+    txt.className = 'msg';
     txt.textContent = message;
     bar.appendChild(txt);
 
@@ -1157,11 +1308,16 @@
           btn.classList.add('nq-queued');
           btn.textContent = '✓';
           if (mode === 'next') {
-            showThumbnailToast('Queued to Play Next!');
+            showThumbnailToast(`Plays next: ${res.item?.title || 'video'}`);
           } else {
-            showThumbnailToast(res.deduplicated ? 'Already in Queue' : 'Added to Queue', meta);
+            showThumbnailToast(
+              `${res.deduplicated ? 'Already queued' : 'Added'}: ${res.item?.title || 'video'}`,
+              meta,
+            );
           }
           refreshTabContext();
+        } else {
+          showThumbnailToast('Could not add to queue');
         }
       };
 
@@ -1219,330 +1375,536 @@
   }
 
   // -------------------------------------------------------------------------
-  // Mobile Floating Pill: One-Tap 2× & + Speed (3A) + Quick Queue
+  // On-Page Controls: speed, volume boost, quick add, up next
+  //
+  // On YouTube these are part of the page: a slim row between the video and its title, plus a
+  // small Queue button in the top bar. Anywhere we do not know the layout (or if YouTube changes
+  // it), the same controls fall back to a small floating dot that opens on tap.
   // -------------------------------------------------------------------------
-  function shouldShowFloatingPill() {
-    if (!settings.showFloatingPill) return false;
-    if (pillDismissedForUrl === location.href) return false;
-    if (document.fullscreenElement) return false;
-    const domain = getDomain();
-    if (Array.isArray(settings.disabledDomains) && settings.disabledDomains.includes(domain)) {
-      return false;
+  const FLOATING_HOST_ID = 'nextqueue-floating-pill-host';
+  const PAGE_HOST_ID = 'speedqueue-page-controls';
+  const HEADER_HOST_ID = 'speedqueue-header-button';
+
+  function isSiteDisabled() {
+    return Array.isArray(settings.disabledDomains) && settings.disabledDomains.includes(getDomain());
+  }
+
+  function wantsPageControls() {
+    return isYouTubeHost(location.hostname) && settings.controlsPlacement !== 'floating';
+  }
+
+  function isVisible(el) {
+    return Boolean(el) && el.isConnected && el.getClientRects().length > 0;
+  }
+
+  /** The element our control row sits directly in front of on a watch page. */
+  function findPageAnchor() {
+    if (!extractYouTubeId(location.href) || isShortsPage()) return null;
+    const selectors = [
+      'ytm-slim-video-metadata-section-renderer', // mobile
+      '#below ytd-watch-metadata', // desktop
+    ];
+    for (const sel of selectors) {
+      const el = Array.from(document.querySelectorAll(sel)).find(isVisible);
+      if (el) return el;
     }
-    if (isPlayerTab) return true;
-    const meta = extractPageMediaMetadata();
-    return Boolean(meta.hasMediaElement);
+    return null;
   }
 
-  let pillUi = null;
-
-  function ensurePillHost() {
-    if (pillHost && pillShadow && pillUi && document.documentElement.contains(pillHost)) return;
-    pillHost = document.createElement('div');
-    pillHost.id = 'nextqueue-floating-pill-host';
-    pillHost.style.cssText =
-      'position:fixed;right:10px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));z-index:2147483646;pointer-events:auto;';
-    pillShadow = pillHost.attachShadow({ mode: 'closed' });
-    document.documentElement.appendChild(pillHost);
-    buildPillUi();
-  }
-
-  function removePillHost() {
-    if (pillHost) {
-      pillHost.remove();
-      pillHost = null;
-      pillShadow = null;
+  /** Where the Queue button goes in the top bar: { parent, before }. */
+  function findHeaderSlot() {
+    const mobile = document.querySelector('header.mobile-topbar-header');
+    if (isVisible(mobile)) {
+      const logo = mobile.querySelector(':scope > ytm-home-logo');
+      return { parent: mobile, before: logo ? logo.nextSibling : null };
     }
-    pillUi = null;
+    const desktop = document.querySelector('ytd-masthead #end');
+    if (isVisible(desktop)) return { parent: desktop, before: desktop.firstChild };
+    return null;
   }
 
-  function showPillToast(text) {
-    if (!pillShadow) return;
-    const el = pillShadow.getElementById('nq-toast');
-    if (!el) return;
-    el.textContent = text;
-    el.classList.add('show');
-    clearTimeout(pillToastTimer);
-    pillToastTimer = setTimeout(() => el.classList.remove('show'), 1700);
+  /** 'page' | 'floating' | null (nothing to show here) */
+  function decidePlacement() {
+    if (!settings.showFloatingPill || isSiteDisabled()) return null;
+    if (wantsPageControls() && findPageAnchor()) return 'page';
+    if (document.fullscreenElement) return null;
+    if (wantsPageControls() && !isShortsPage()) {
+      if (extractYouTubeId(location.href)) {
+        // YouTube builds the page in stages; give the real spot a moment before falling back.
+        return Date.now() - urlSince < 6000 ? 'waiting' : 'floating';
+      }
+      return findHeaderSlot() ? null : 'floating';
+    }
+    if (isPlayerTab || primaryMedia || isQueueablePage()) return 'floating';
+    return isYouTubeHost(location.hostname) ? 'floating' : null;
   }
 
-  function setShown(el, shown) {
-    if (!el) return;
-    el.style.display = shown ? '' : 'none';
+  /** Is this page itself something that can go in the queue (not just a home or search page)? */
+  function isQueueablePage() {
+    if (isYouTubeHost(location.hostname)) return Boolean(extractYouTubeId(location.href));
+    return Boolean(findPrimaryMediaElement()) || isQueueableVideoLink(location.href);
   }
 
-  /**
-   * Build the pill DOM once. Subsequent renders update text/classes/visibility in place,
-   * so an incoming state sync can never replace the button between pointerdown and click
-   * (which previously made "Queue"/speed taps intermittently do nothing on touch screens).
-   */
-  function buildPillUi() {
+  function svgIcon(paths, size = 18) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('aria-hidden', 'true');
+    for (const d of paths) {
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('d', d);
+      p.setAttribute('fill', 'none');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '2');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+  const ICON_QUEUE = ['M4 6h16', 'M4 12h9', 'M4 18h7', 'M16 12.5v7l5.5-3.5z'];
+  const ICON_VOLUME = ['M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z', 'M15.5 9a4 4 0 0 1 0 6', 'M18.3 6.3a8 8 0 0 1 0 11.4'];
+  const ICON_SKIP = ['M6 5.5v13l9.5-6.5z', 'M18.5 5.5v13'];
+
+  /** Match the page: YouTube flips between light and dark independently of the system. */
+  function isPageDark() {
+    if (isYouTubeHost(location.hostname)) {
+      const root = document.documentElement;
+      if (root.hasAttribute('dark')) return true;
+    }
+    for (const el of [document.querySelector('ytm-app, ytd-app'), document.body, document.documentElement]) {
+      const m = el && getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
+      if (!m || (m.length === 4 && Number(m[3]) < 0.5)) continue;
+      return 0.299 * m[0] + 0.587 * m[1] + 0.114 * m[2] < 128;
+    }
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+  }
+
+  const CONTROLS_CSS = `
+    :host { all: initial; }
+    .root {
+      --text: #0f0f0f; --muted: #606060; --chip: rgba(0, 0, 0, 0.06); --line: rgba(0, 0, 0, 0.1);
+      --accent: #6d28d9; --on-accent: #fff; --surface: #fff;
+      font-family: Roboto, system-ui, -apple-system, sans-serif; font-size: 14px; line-height: 1.3;
+      color: var(--text); -webkit-tap-highlight-color: transparent;
+    }
+    .root.dark {
+      --text: #f1f1f1; --muted: #aaa; --chip: rgba(255, 255, 255, 0.12); --line: rgba(255, 255, 255, 0.16);
+      --accent: #a78bfa; --on-accent: #17102b; --surface: #212121;
+    }
+    [hidden] { display: none !important; }
+    button {
+      appearance: none; border: 0; margin: 0; font: inherit; font-weight: 500; color: inherit;
+      background: var(--chip); height: 40px; padding: 0 14px; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      white-space: nowrap; cursor: pointer; touch-action: manipulation;
+    }
+    button:active { opacity: 0.65; }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button.on { background: var(--accent); color: var(--on-accent); }
+    svg { flex: none; }
+    .row { display: flex; align-items: center; gap: 8px; }
+    .spacer { flex: 1; min-width: 0; }
+    .group { display: inline-flex; background: var(--chip); border-radius: 999px; }
+    .group button { background: transparent; }
+    .group button.on { background: var(--accent); }
+    #nq-speed { min-width: 52px; }
+    #nq-speed-plus { width: 42px; padding: 0; font-size: 18px; }
+    #nq-boost { position: relative; }
+    #nq-boost .hint {
+      position: absolute; top: 5px; right: 8px; width: 7px; height: 7px; border-radius: 50%;
+      background: var(--accent);
+    }
+
+    .next {
+      margin-top: 8px; padding-left: 14px; background: var(--chip); border-radius: 12px;
+      min-height: 44px; overflow: hidden;
+    }
+    .next button { background: transparent; border-radius: 0; height: 44px; }
+    #nq-queue {
+      flex: 1; min-width: 0; padding: 0; justify-content: flex-start; gap: 8px; font-weight: 400;
+    }
+    #nq-queue .label { color: var(--muted); flex: none; }
+    #nq-queue .title { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+    #nq-next { padding: 0 16px; }
+
+    .volume { margin-top: 8px; padding: 10px 14px 12px; background: var(--chip); border-radius: 12px; }
+    .volume .value { font-weight: 500; min-width: 46px; text-align: right; font-variant-numeric: tabular-nums; }
+    .volume input {
+      flex: 1; min-width: 0; height: 40px; margin: 0; accent-color: var(--accent); cursor: pointer;
+      touch-action: none;
+    }
+    .volume .note { color: var(--muted); font-size: 13px; }
+    .volume button { height: 36px; padding: 0 12px; }
+
+    .root.page { padding: 10px 12px 4px; }
+    .root.page.desktop { padding: 0 0 10px; }
+
+    .root.floating .panel {
+      width: min(372px, calc(100vw - 24px)); box-sizing: border-box; padding: 10px;
+      background: var(--surface); border: 1px solid var(--line); border-radius: 18px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+    }
+    .next #nq-collapse { width: 48px; padding: 0; font-size: 20px; }
+    #nq-dot {
+      position: relative; width: 46px; height: 46px; padding: 0; background: var(--surface);
+      border: 1px solid var(--line); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    }
+    .badge {
+      background: var(--accent); color: var(--on-accent); font-size: 11px; font-weight: 700;
+      min-width: 18px; height: 18px; padding: 0 5px; box-sizing: border-box; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    #nq-dot .badge { position: absolute; top: -5px; right: -5px; }
+
+    .root.header { display: flex; align-items: center; height: 100%; }
+    .root.header button { position: relative; height: 40px; width: 40px; padding: 0; background: transparent; }
+    .root.header .badge {
+      position: absolute; top: 2px; right: 0; font-size: 10px; min-width: 16px; height: 16px; padding: 0 4px;
+    }
+  `;
+
+  let ui = null; // { placement, host, shadow, root, refs }
+  let headerUi = null;
+  let boostGain = 1;
+  let boostPanelOpen = false;
+  let placementTimer = null;
+
+  function makeHost(id, css) {
+    const host = document.createElement('div');
+    host.id = id;
+    host.style.cssText = css;
+    const shadow = host.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
-    style.textContent = `
-      .dot {
-        width: 44px; height: 44px; border-radius: 999px;
-        background: rgba(20, 18, 34, 0.92);
-        border: 1.5px solid rgba(139, 92, 246, 0.75);
-        color: #fff; font-family: system-ui, -apple-system, sans-serif;
-        font-weight: 800; font-size: 12px;
-        display: flex; align-items: center; justify-content: center;
-        box-shadow: 0 8px 24px rgba(0,0,0,0.45);
-        cursor: pointer; position: relative;
-      }
-      .dot .badge {
-        position: absolute; top: -4px; right: -4px;
-        min-width: 18px; height: 18px; border-radius: 999px;
-        display: flex; align-items: center; justify-content: center; padding: 0 4px;
-      }
-      .wrap {
-        position: relative;
-        font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-      }
-      .toast {
-        position: absolute; bottom: 52px; right: 0;
-        background: #1e1b4b; color: #f3e8ff;
-        border: 1px solid rgba(167,139,250,0.55);
-        padding: 6px 12px; border-radius: 999px;
-        font-size: 12px; font-weight: 700; white-space: nowrap;
-        opacity: 0; transform: translateY(6px);
-        transition: opacity 0.16s ease, transform 0.16s ease;
-        pointer-events: none;
-      }
-      .toast.show { opacity: 1; transform: translateY(0); }
-      .pill {
-        display: flex; align-items: center; gap: 4px;
-        background: rgba(15, 15, 26, 0.92);
-        backdrop-filter: blur(12px);
-        border: 1px solid rgba(139, 92, 246, 0.48);
-        border-radius: 999px;
-        padding: 4px 6px;
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
-        color: #f8fafc;
-      }
-      button {
-        appearance: none; border: none; background: transparent; color: #f8fafc;
-        font-family: inherit; font-size: 12px; font-weight: 800;
-        height: 34px; padding: 0 10px; border-radius: 999px;
-        display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
-        white-space: nowrap;
-      }
-      button:active { transform: scale(0.94); }
-      .primary {
-        background: linear-gradient(135deg, #7c3aed, #ec4899);
-        color: #fff;
-      }
-      .secondary { background: rgba(255, 255, 255, 0.11); }
-      .speed-plus {
-        width: 30px; padding: 0; justify-content: center;
-        background: rgba(255, 255, 255, 0.12); font-size: 15px;
-      }
-      .divider {
-        width: 1px; height: 18px; background: rgba(255, 255, 255, 0.15); margin: 0 1px;
-      }
-      .close {
-        width: 26px; height: 26px; padding: 0; justify-content: center;
-        color: #94a3b8; font-size: 14px;
-      }
-      .badge {
-        background: #ec4899; color: #fff; font-size: 10px; font-weight: 800;
-        min-width: 17px; height: 17px; border-radius: 999px;
-        display: inline-flex; align-items: center; justify-content: center; padding: 0 4px;
-      }
-    `;
+    style.textContent = CONTROLS_CSS;
+    const root = document.createElement('div');
+    root.className = 'root';
+    shadow.append(style, root);
+    // Taps and keys in our controls are ours: YouTube seeks on arrow keys and opens the
+    // description on taps near the title.
+    for (const type of ['click', 'pointerdown', 'pointerup', 'touchstart', 'touchmove', 'touchend', 'mousedown', 'mouseup', 'keydown', 'keyup']) {
+      host.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
+    }
+    return { host, shadow, root };
+  }
 
-    const dot = document.createElement('button');
-    dot.className = 'dot';
-    dot.id = 'nq-dot';
-    dot.title = 'Expand SpeedQueue bar';
-    dot.setAttribute('aria-label', 'Expand SpeedQueue controls');
-    const dotLabel = document.createElement('span');
-    dotLabel.textContent = 'SQ';
-    const dotBadge = document.createElement('span');
-    dotBadge.className = 'badge';
-    dot.append(dotLabel, dotBadge);
+  function makeButton(id, label, ...children) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.id = id;
+    b.setAttribute('aria-label', label);
+    b.title = label;
+    b.append(...children);
+    return b;
+  }
 
-    const wrap = document.createElement('div');
-    wrap.className = 'wrap';
-    const toast = document.createElement('div');
-    toast.className = 'toast';
-    toast.id = 'nq-toast';
-    toast.setAttribute('role', 'status');
-    toast.setAttribute('aria-live', 'polite');
-    const pill = document.createElement('div');
-    pill.className = 'pill';
-
-    const makeBtn = (id, cls, label) => {
-      const b = document.createElement('button');
-      b.id = id;
-      b.className = cls;
-      if (label !== undefined) b.textContent = label;
-      return b;
-    };
-
-    const speedBtn = makeBtn('nq-speed', 'secondary', '2×');
-    speedBtn.setAttribute('aria-label', 'Toggle 2× playback speed');
-    const speedPlusBtn = makeBtn('nq-speed-plus', 'speed-plus', '+');
-    speedPlusBtn.title = 'Faster (2.25×, 2.5×, 3×, 3.5×, 4×)';
-    speedPlusBtn.setAttribute('aria-label', 'Increase playback speed');
-    const speedDivider = document.createElement('span');
-    speedDivider.className = 'divider';
-
-    const nextBtn = makeBtn('nq-next', 'secondary', '⏭');
-    nextBtn.title = 'Skip to next video in SpeedQueue';
-    nextBtn.setAttribute('aria-label', 'Skip to next item in queue');
-
-    // Separate quick-add control for the current page (non-player tabs only).
-    const addBtn = makeBtn('nq-add', 'secondary', '+ Page');
-    addBtn.title = 'Add current page to Queue';
-    addBtn.setAttribute('aria-label', 'Add current page to queue');
-
-    // Main Queue button is always present and always opens the SpeedQueue page.
-    const queueBtn = makeBtn('nq-queue', 'primary');
-    queueBtn.title = 'Open SpeedQueue';
-    queueBtn.setAttribute('aria-label', 'Open SpeedQueue');
-    const queueLabel = document.createElement('span');
-    queueLabel.textContent = 'Queue';
-    const queueBadge = document.createElement('span');
-    queueBadge.className = 'badge';
-    queueBtn.append(queueLabel, queueBadge);
-
-    const collapseBtn = makeBtn('nq-collapse', 'close', '−');
-    collapseBtn.title = 'Minimize bar';
-    collapseBtn.setAttribute('aria-label', 'Minimize SpeedQueue controls');
-
-    pill.append(speedBtn, speedPlusBtn, speedDivider, nextBtn, addBtn, queueBtn, collapseBtn);
-    wrap.append(toast, pill);
-    pillShadow.append(style, dot, wrap);
-
-    pillUi = {
-      dot,
-      dotLabel,
-      dotBadge,
-      wrap,
-      toast,
-      speedBtn,
-      speedPlusBtn,
-      speedDivider,
-      nextBtn,
-      addBtn,
-      queueBtn,
-      queueLabel,
-      queueBadge,
-      collapseBtn,
-    };
-
-    dot.addEventListener('click', (e) => {
-      if (!e.isTrusted) return;
-      pillCollapsed = false;
-      renderFloatingPill();
+  function onTap(el, fn) {
+    // Page scripts cannot fake these taps.
+    el.addEventListener('click', (e) => {
+      if (e.isTrusted) fn(e);
     });
+  }
 
-    speedBtn.addEventListener('click', (e) => {
-      if (!e.isTrusted) return;
-      toggleTwoXSpeed();
+  async function openQueuePage() {
+    const res = await browser.runtime.sendMessage({ type: 'OPEN_FULL_PLAYER' }).catch(() => null);
+    if (!res?.ok) showThumbnailToast('Could not open queue');
+  }
+
+  async function addCurrentPage() {
+    const media = extractPageMediaMetadata();
+    const res = await browser.runtime
+      .sendMessage({ type: 'ADD_TO_QUEUE', item: media })
+      .catch(() => null);
+    if (res?.ok) {
+      inQueue = true;
+      const name = res.item?.title || 'this video';
+      showThumbnailToast(`${res.deduplicated ? 'Already queued' : 'Added'}: ${name}`);
+      renderControls();
+      setTimeout(() => refreshTabContext(), 300);
+    } else {
+      showThumbnailToast('Could not add to queue');
+    }
+  }
+
+  function buildControls(placement) {
+    const id = placement === 'page' ? PAGE_HOST_ID : FLOATING_HOST_ID;
+    const css =
+      placement === 'page'
+        ? 'display:block;'
+        : 'position:fixed;right:12px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));z-index:2147483646;';
+    const { host, shadow, root } = makeHost(id, css);
+    root.classList.add(placement);
+    if (location.hostname === 'www.youtube.com') root.classList.add('desktop');
+
+    const refs = { panel: document.createElement('div') };
+    refs.panel.className = 'panel';
+
+    // Row 1: speed, volume, add
+    const row = document.createElement('div');
+    row.className = 'row';
+    refs.speedGroup = document.createElement('span');
+    refs.speedGroup.className = 'group';
+    refs.speed = makeButton('nq-speed', 'Jump to 2× speed', '2×');
+    refs.speedPlus = makeButton('nq-speed-plus', 'Faster', '+');
+    refs.speedGroup.append(refs.speed, refs.speedPlus);
+    refs.boostLabel = document.createElement('span');
+    refs.boostHint = document.createElement('span');
+    refs.boostHint.className = 'hint';
+    refs.boost = makeButton('nq-boost', 'Boost volume', svgIcon(ICON_VOLUME), refs.boostLabel, refs.boostHint);
+    const spacer = document.createElement('span');
+    spacer.className = 'spacer';
+    refs.add = makeButton('nq-add', 'Add this video to the queue');
+    row.append(refs.speedGroup, refs.boost, spacer, refs.add);
+
+    // Row 2 (on demand): volume for this video
+    refs.volume = document.createElement('div');
+    refs.volume.className = 'volume';
+    refs.volume.id = 'nq-volume';
+    const sliderRow = document.createElement('div');
+    sliderRow.className = 'row';
+    refs.slider = document.createElement('input');
+    refs.slider.id = 'nq-boost-slider';
+    refs.slider.type = 'range';
+    refs.slider.min = '100';
+    refs.slider.max = '400';
+    refs.slider.step = '10';
+    refs.slider.setAttribute('aria-label', 'Volume for this video');
+    refs.value = document.createElement('span');
+    refs.value.className = 'value';
+    sliderRow.append(refs.slider, refs.value);
+    const noteRow = document.createElement('div');
+    noteRow.className = 'row';
+    refs.note = document.createElement('span');
+    refs.note.className = 'note spacer';
+    refs.match = makeButton('nq-boost-match', 'Raise this quiet video to normal volume');
+    refs.reset = makeButton('nq-boost-reset', 'Back to normal volume', 'Reset');
+    noteRow.append(refs.note, refs.match, refs.reset);
+    refs.volume.append(sliderRow, noteRow);
+
+    // Row 3 (when something is queued): what plays next. Tap for the queue.
+    refs.next = document.createElement('div');
+    refs.next.className = 'row next';
+    refs.queue = makeButton('nq-queue', 'Open queue');
+    refs.nextLabel = document.createElement('span');
+    refs.nextLabel.className = 'label';
+    refs.nextTitle = document.createElement('span');
+    refs.nextTitle.className = 'title';
+    refs.queue.append(refs.nextLabel, refs.nextTitle);
+    refs.skip = makeButton('nq-next', 'Play next in queue now', svgIcon(ICON_SKIP, 20));
+    refs.next.append(refs.queue, refs.skip);
+
+    refs.panel.append(row, refs.volume, refs.next);
+
+    if (placement === 'floating') {
+      refs.dotBadge = document.createElement('span');
+      refs.dotBadge.className = 'badge';
+      refs.dot = makeButton('nq-dot', 'Open SpeedQueue controls', svgIcon(ICON_QUEUE, 22), refs.dotBadge);
+      refs.collapse = makeButton('nq-collapse', 'Minimize SpeedQueue controls', '−');
+      refs.next.append(refs.collapse);
+      root.append(refs.dot);
+      onTap(refs.dot, () => {
+        pillCollapsed = false;
+        thumbToastHost?.remove(); // it would cover the panel
+        renderControls();
+      });
+      onTap(refs.collapse, () => {
+        pillCollapsed = true;
+        renderControls();
+      });
+    }
+    root.append(refs.panel);
+
+    onTap(refs.speed, toggleTwoXSpeed);
+    onTap(refs.speedPlus, stepFasterSpeed);
+    onTap(refs.boost, () => {
+      boostPanelOpen = !boostPanelOpen;
+      requestPlayerInfo();
+      renderControls();
     });
-
-    speedPlusBtn.addEventListener('click', (e) => {
-      if (!e.isTrusted) return;
-      stepFasterSpeed();
+    refs.slider.addEventListener('input', (e) => {
+      if (e.isTrusted) setBoost(Number(refs.slider.value) / 100);
     });
-
-    nextBtn.addEventListener('click', (e) => {
-      if (!e.isTrusted) return;
+    onTap(refs.match, () => setBoost(getMatchGain()));
+    onTap(refs.reset, () => setBoost(1));
+    onTap(refs.add, addCurrentPage);
+    onTap(refs.queue, openQueuePage);
+    onTap(refs.skip, () => {
       if (primaryMedia) primaryMedia.pause();
       triggerAdvanceToQueue(false);
     });
 
-    addBtn.addEventListener('click', async (e) => {
-      if (!e.isTrusted) return;
-      if (isPlayerTab) return;
-      const media = extractPageMediaMetadata();
-      const res = await browser.runtime
-        .sendMessage({ type: 'ADD_TO_QUEUE', item: media })
-        .catch(() => null);
-      if (res?.ok) {
-        inQueue = true;
-        showPillToast(res.deduplicated ? 'Already in Queue' : 'Added to Queue!');
-        setTimeout(() => refreshTabContext(), 300);
-      } else {
-        showPillToast('Could not add to queue');
-      }
-    });
-
-    queueBtn.addEventListener('click', async (e) => {
-      if (!e.isTrusted) return;
-      const res = await browser.runtime
-        .sendMessage({ type: 'OPEN_FULL_PLAYER' })
-        .catch(() => null);
-      if (!res?.ok) showPillToast('Could not open queue');
-    });
-
-    collapseBtn.addEventListener('click', (e) => {
-      if (!e.isTrusted) return;
-      pillCollapsed = true;
-      renderFloatingPill();
-    });
+    return { placement, host, shadow, root, refs };
   }
 
-  function renderFloatingPill() {
-    if (!shouldShowFloatingPill()) {
-      removePillHost();
+  function removeControls() {
+    ui?.host.remove();
+    ui = null;
+  }
+
+  // ---- Volume boost (this video only; page-world.js does the audio work) ----
+  function setBoost(gain) {
+    boostGain = Math.min(4, Math.max(1, Math.round(gain * 100) / 100));
+    postToPage({ channel: CHANNEL, from: 'content', type: 'BOOST_SET', gain: boostGain });
+    renderControls();
+  }
+
+  /** Gain that brings a quiet video up to YouTube's normal level (1 if it is not quiet). */
+  function getMatchGain() {
+    const db = getCurrentPlayerInfo()?.loudnessDb;
+    if (!Number.isFinite(db) || db > -2) return 1;
+    return Math.min(4, Math.round(10 ** (-db / 20) * 10) / 10);
+  }
+
+  /** The page script decides whether this is really a new video, and answers with BOOST_STATE. */
+  function recheckBoost() {
+    boostPanelOpen = false;
+    postToPage({ channel: CHANNEL, from: 'content', type: 'BOOST_CHECK' });
+  }
+
+  const setText = (el, text) => {
+    if (el.textContent !== text) el.textContent = text;
+  };
+  const setLabel = (el, text) => {
+    if (el.getAttribute('aria-label') !== text) {
+      el.setAttribute('aria-label', text);
+      el.title = text;
+    }
+  };
+
+  /** Put a host where it belongs without disturbing it if it is already there. */
+  function mount(host, parent, before) {
+    if (before === host) return;
+    if (host.parentNode === parent && (host.nextSibling === before || before === undefined)) return;
+    parent.insertBefore(host, before || null);
+  }
+
+  function mobileHeaderIcon() {
+    return Array.from(
+      document.querySelectorAll('header.mobile-topbar-header .mobile-topbar-header-content button'),
+    ).find(isVisible);
+  }
+
+  function renderHeaderButton() {
+    const slot =
+      settings.showFloatingPill && wantsPageControls() && !isSiteDisabled() ? findHeaderSlot() : null;
+    if (!slot) {
+      headerUi?.host.remove();
+      headerUi = null;
       return;
     }
-    ensurePillHost();
-    const refs = pillUi;
-    if (!refs) return;
+    if (!headerUi) {
+      const { host, shadow, root } = makeHost(HEADER_HOST_ID, 'display:block;flex:none;align-self:center;');
+      root.classList.add('header');
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      const button = makeButton('nq-header-queue', 'Open queue', svgIcon(ICON_QUEUE, 24), badge);
+      onTap(button, openQueuePage);
+      root.append(button);
+      headerUi = { host, shadow, root, button, badge };
+    }
+    if (headerUi.host.parentNode !== slot.parent) slot.parent.insertBefore(headerUi.host, slot.before);
+    // The top bar on a mobile watch page is always black, whatever the theme.
+    const onBlack = Boolean(headerUi.host.closest('[data-mode="watch"]'));
+    headerUi.root.classList.toggle('dark', onBlack || isPageDark());
+    setText(headerUi.badge, String(remainingCount));
+    headerUi.badge.hidden = remainingCount === 0;
+    // Small phone, signed out: YouTube's "Open App" button leaves no room next to the logo.
+    const icon = mobileHeaderIcon();
+    const crowded = icon && icon.getBoundingClientRect().left < headerUi.host.getBoundingClientRect().right - 14;
+    headerUi.root.style.visibility = crowded ? 'hidden' : '';
+    setLabel(headerUi.button, remainingCount > 0 ? `Open queue, ${remainingCount} up next` : 'Open queue');
+  }
 
-    const activeRate = primaryMedia ? primaryMedia.playbackRate : desiredRate;
-    const isFast = activeRate >= 1.95;
-
-    // Collapsed dot vs expanded bar
-    setShown(refs.wrap, !pillCollapsed);
-    setShown(refs.dot, pillCollapsed);
-    refs.dotLabel.textContent = isFast ? formatRateLabel(activeRate) : 'SQ';
-    refs.dotBadge.textContent = remainingCount > 0 ? String(remainingCount) : '';
-    setShown(refs.dotBadge, remainingCount > 0);
-
-    // (3A) One-Tap 2× Toggle + Faster Stepper (shown whenever a video/audio element exists)
-    const showSpeed = Boolean(primaryMedia);
-    setShown(refs.speedBtn, showSpeed);
-    setShown(refs.speedPlusBtn, showSpeed);
-    setShown(refs.speedDivider, showSpeed);
-    if (showSpeed) {
-      refs.speedBtn.className = isFast ? 'primary' : 'secondary';
-      refs.speedBtn.textContent = isFast ? formatRateLabel(activeRate) : '2×';
-      refs.speedBtn.title = isFast ? 'Tap to return to 1×' : 'Jump to 2× speed';
-      refs.speedBtn.setAttribute(
-        'aria-label',
-        isFast ? `Playback speed ${formatRateLabel(activeRate)} — return to 1×` : 'Jump to 2× playback speed',
-      );
+  /**
+   * Buttons are created once and updated in place, so a state update arriving between touch-down
+   * and touch-up can never swallow a tap.
+   */
+  function renderControls() {
+    renderHeaderButton();
+    const placement = decidePlacement();
+    if (placement === 'waiting') {
+      clearTimeout(placementTimer);
+      placementTimer = setTimeout(renderControls, 700);
+      if (ui?.placement === 'floating') removeControls();
+      return;
+    }
+    if (!placement) {
+      removeControls();
+      return;
+    }
+    if (!ui || ui.placement !== placement) {
+      removeControls();
+      ui = buildControls(placement);
+    }
+    if (placement === 'page') {
+      const anchor = findPageAnchor();
+      mount(ui.host, anchor.parentNode, anchor);
+    } else if (!ui.host.isConnected) {
+      document.documentElement.appendChild(ui.host);
     }
 
-    // Skip button
-    setShown(refs.nextBtn, hasNext && (isPlayerTab || remainingCount > 0));
-
-    // Quick-add current page: only on normal (non-player) tabs, as a separate secondary control
-    setShown(refs.addBtn, !isPlayerTab);
-    if (!isPlayerTab) {
-      refs.addBtn.className = 'secondary';
-      refs.addBtn.textContent = inQueue ? '✓ Page' : '+ Page';
-      refs.addBtn.title = inQueue ? 'Already in Queue — open Queue to manage it' : 'Add current page to Queue';
-      refs.addBtn.setAttribute(
-        'aria-label',
-        inQueue ? 'Current page is already in queue' : 'Add current page to queue',
-      );
+    const { refs, root } = ui;
+    root.classList.toggle('dark', isPageDark());
+    if (placement === 'floating') {
+      refs.dot.hidden = !pillCollapsed;
+      refs.panel.hidden = pillCollapsed;
+      setText(refs.dotBadge, String(remainingCount));
+      refs.dotBadge.hidden = remainingCount === 0;
     }
 
-    // Main Queue button: always opens the full SpeedQueue page (never just silently adds)
-    refs.queueBtn.className = 'primary';
-    refs.queueLabel.textContent = 'Queue';
-    refs.queueBtn.title = remainingCount > 0 ? `Open SpeedQueue — ${remainingCount} up next` : 'Open SpeedQueue';
-    refs.queueBtn.setAttribute(
-      'aria-label',
-      remainingCount > 0 ? `Open SpeedQueue, ${remainingCount} item${remainingCount === 1 ? '' : 's'} up next` : 'Open SpeedQueue',
+    // Speed
+    const rate = primaryMedia ? primaryMedia.playbackRate : desiredRate;
+    const isFast = rate >= 1.95;
+    refs.speedGroup.hidden = placement === 'floating' && !primaryMedia;
+    refs.speed.classList.toggle('on', isFast);
+    setText(refs.speed, isFast ? formatRateLabel(rate) : '2×');
+    setLabel(refs.speed, isFast ? `Speed ${formatRateLabel(rate)}, tap for normal` : 'Jump to 2× speed');
+
+    // Volume
+    const matchGain = getMatchGain();
+    const boosted = boostGain > 1;
+    const percent = `${Math.round(boostGain * 100)}%`;
+    refs.boost.hidden = placement === 'floating' && !primaryMedia;
+    refs.boost.classList.toggle('on', boosted);
+    refs.boost.setAttribute('aria-expanded', String(boostPanelOpen));
+    setText(refs.boostLabel, boosted ? percent : 'Boost');
+    refs.boostHint.hidden = boosted || matchGain < 1.4;
+    setLabel(
+      refs.boost,
+      boosted
+        ? `Volume ${percent} for this video`
+        : matchGain >= 1.4
+          ? 'This video is quiet. Boost volume'
+          : 'Boost volume',
     );
-    refs.queueBadge.textContent = remainingCount > 0 ? String(remainingCount) : '';
-    setShown(refs.queueBadge, remainingCount > 0);
+    refs.volume.hidden = !boostPanelOpen || refs.boost.hidden;
+    setText(refs.value, percent);
+    if (Number(refs.slider.value) !== Math.round(boostGain * 100)) {
+      refs.slider.value = String(Math.round(boostGain * 100));
+    }
+    refs.reset.hidden = !boosted;
+    refs.match.hidden = matchGain <= 1 || Math.abs(matchGain - boostGain) < 0.05;
+    setText(refs.match, `Match normal (${Math.round(matchGain * 100)}%)`);
+    setText(refs.note, 'This video only');
+
+    // Quick add. Hidden when this video is already playing from the queue.
+    refs.add.hidden = isPlayerTab || !isQueueablePage();
+    refs.add.disabled = inQueue;
+    setText(refs.add, inQueue ? '✓ Queued' : '+ Queue');
+    setLabel(refs.add, inQueue ? 'Already in the queue' : 'Add this video to the queue');
+
+    // Up next
+    const showNext = placement === 'floating' || Boolean(nextItem);
+    refs.next.hidden = !showNext;
+    setText(refs.nextLabel, nextItem ? 'Up next' : '');
+    setText(
+      refs.nextTitle,
+      nextItem ? nextItem.title : remainingCount > 0 ? `Queue (${remainingCount})` : 'Open queue',
+    );
+    refs.skip.hidden = !nextItem;
+    setLabel(refs.queue, nextItem ? `Open queue. Up next: ${nextItem.title}` : 'Open queue');
   }
 
   // -------------------------------------------------------------------------
@@ -1553,11 +1915,13 @@
       const hasMedia = Boolean(findPrimaryMediaElement());
       const res = await browser.runtime.sendMessage({
         type: 'GET_TAB_CONTEXT',
-        url: location.href,
+        url: getMediaUrl(),
         hasMedia,
       });
       if (!res || !res.ok) return;
       isPlayerTab = Boolean(res.isPlayerTab);
+      isBoundTab = Boolean(res.isBoundTab);
+      sleepAtEnd = Boolean(res.sleepAtEnd) && isBoundTab;
       if (!isPlayerTab) {
         stopAutoplayLoop();
         removeTapToPlayOverlay();
@@ -1593,7 +1957,7 @@
         }
       }
 
-      renderFloatingPill();
+      renderControls();
       scheduleThumbnailScan();
     } catch {
       // Background may be waking up
@@ -1605,9 +1969,25 @@
     if (event.origin !== location.origin) return;
     const data = event.data;
     if (!data || data.channel !== CHANNEL || data.from !== 'page') return;
-    if (data.type === 'MEDIA_SESSION_ACTION') {
-      // Only the active player tab may relay media-session next/prev actions.
-      if (!isPlayerTab) return;
+    if (data.type === 'PLAYER_INFO') {
+      const info = data.info && typeof data.info === 'object' ? data.info : null;
+      playerInfo = info && {
+        videoId: String(info.videoId || '').slice(0, 20),
+        title: String(info.title || '').slice(0, 300),
+        author: String(info.author || '').slice(0, 120),
+        loudnessDb: Number.isFinite(info.loudnessDb) ? info.loudnessDb : null,
+        playability: String(info.playability || '').slice(0, 40),
+      };
+      if (getCurrentPlayerInfo()) announcePlaying();
+      renderControls();
+    } else if (data.type === 'BOOST_STATE') {
+      boostGain = Number.isFinite(data.gain) ? Math.min(4, Math.max(1, data.gain)) : 1;
+      if (data.error === 'no-media') showThumbnailToast('Start the video first, then boost it');
+      else if (data.error) showThumbnailToast('Volume boost is not possible for this video');
+      renderControls();
+    } else if (data.type === 'MEDIA_SESSION_ACTION') {
+      // Only the tab the queue plays in may relay media-session next/prev actions.
+      if (!isBoundTab) return;
       if (data.action === 'next') {
         triggerAdvanceToQueue(false);
       } else if (data.action === 'prev') {
@@ -1627,6 +2007,14 @@
     const expectedId = browser.runtime.id;
     if (sender && expectedId && sender.id && sender.id !== expectedId) return undefined;
 
+    if (message.type === 'NEXTQUEUE_PING') {
+      const el = primaryMedia || findPrimaryMediaElement();
+      return Promise.resolve({
+        ok: true,
+        playing: Boolean(el && !el.paused && !el.ended && isDeliberateMedia(el)),
+      });
+    }
+
     if (message.type === 'NEXTQUEUE_EXTRACT_MEDIA') {
       return Promise.resolve({ ok: true, media: extractPageMediaMetadata() });
     }
@@ -1636,6 +2024,9 @@
         return Promise.resolve({ ok: false, handled: false });
       }
       isPlayerTab = true;
+      isBoundTab = true;
+      nextItem = message.nextItem || null;
+      sleepAtEnd = Boolean(message.sleepAtEnd);
       currentItem = message.item || currentItem;
       if (message.settings) {
         settings = { ...settings, ...message.settings };
@@ -1679,6 +2070,9 @@
 
     if (message.type === 'NEXTQUEUE_PLAYER_ACTIVATE') {
       isPlayerTab = true;
+      isBoundTab = true;
+      nextItem = message.nextItem || null;
+      sleepAtEnd = Boolean(message.sleepAtEnd);
       currentItem = message.item || currentItem;
       if (message.settings) {
         settings = { ...settings, ...message.settings };
@@ -1695,6 +2089,7 @@
 
       const best = findPrimaryMediaElement();
       if (best) attachToMediaElement(best);
+      if (message.restart && best) best.currentTime = 0;
       if (message.autoplay) startAutoplayLoop();
       refreshTabContext();
       return Promise.resolve({ ok: true });
@@ -1702,6 +2097,8 @@
 
     if (message.type === 'NEXTQUEUE_TAB_SYNC') {
       isPlayerTab = Boolean(message.isPlayerTab);
+      isBoundTab = Boolean(message.isBoundTab);
+      sleepAtEnd = Boolean(message.sleepAtEnd) && isBoundTab;
       if (!isPlayerTab) {
         stopAutoplayLoop();
         removeTapToPlayOverlay();
@@ -1726,6 +2123,7 @@
       }
       if (Array.isArray(message.queuedCanonicalUrls)) {
         queuedCanonicalUrls = new Set(message.queuedCanonicalUrls);
+        inQueue = queuedCanonicalUrls.has(canonicalizeLocalUrl(getMediaUrl()));
       }
       if (message.settings) {
         settings = { ...settings, ...message.settings };
@@ -1736,7 +2134,7 @@
       }
       const syncHasQueueContext = Object.prototype.hasOwnProperty.call(message, 'nextItem');
       syncPageWorldConfig();
-      renderFloatingPill();
+      renderControls();
       scheduleThumbnailScan();
       if (!syncHasQueueContext && !isPlayerTab && remainingCount > 0 && findPrimaryMediaElement()) {
         // Non-known-site page with real media: fetch its scoped Up Next context
@@ -1753,16 +2151,19 @@
     return undefined;
   });
 
-  document.addEventListener('fullscreenchange', () => renderFloatingPill());
+  document.addEventListener('fullscreenchange', () => renderControls());
 
+  // YouTube mutates its page constantly, so do the layout-dependent work at most twice a second.
+  let mutationTimer = null;
   const observer = new MutationObserver(() => {
-    if (document.hidden) return;
-    const best = findPrimaryMediaElement();
-    if (best && best !== primaryMedia) {
-      attachToMediaElement(best);
-      renderFloatingPill();
-    }
-    scheduleThumbnailScan();
+    if (document.hidden || mutationTimer) return;
+    mutationTimer = setTimeout(() => {
+      mutationTimer = null;
+      const best = findPrimaryMediaElement();
+      if (best && best !== primaryMedia) attachToMediaElement(best);
+      renderControls(); // puts our controls back if the site re-rendered around them
+      scheduleThumbnailScan();
+    }, 500);
   });
 
   document.addEventListener('visibilitychange', () => {
@@ -1773,27 +2174,38 @@
     observer.observe(document.body, { childList: true, subtree: true });
   }
 
-  const handlePossibleNavigation = () => {
+  function handlePossibleNavigation() {
     if (location.href === trackedUrl) return;
+    const sameVideo =
+      extractYouTubeId(trackedUrl) && extractYouTubeId(trackedUrl) === extractYouTubeId(location.href);
     trackedUrl = location.href;
+    if (sameVideo) return; // YouTube only tidied up the address (&t=, &pp=...)
+    urlSince = Date.now();
     endedFiredForUrl = '';
     countdownCancelledForUrl = '';
     appliedResumeForUrl = '';
     autoplayStartedForUrl = '';
+    announcedUrl = '';
+    advanceCheck = null;
+    recheckBoost();
     hideUpNextCountdown();
     // Only detach if the underlying <video> element actually changed or left the DOM
     const best = findPrimaryMediaElement();
     if (!best || best !== primaryMedia) {
       detachPrimaryMedia();
     }
-    if (isPlayerTab && !pageMatchesCurrentItem()) {
+    if (!pageMatchesCurrentItem()) {
+      // This tab wandered off the queue's current item: stop speaking for it.
+      isPlayerTab = false;
       stopAutoplayLoop();
       removeTapToPlayOverlay();
     }
+    renderControls();
     setTimeout(() => refreshTabContext(), 350);
-  };
+  }
 
   window.addEventListener('yt-navigate-finish', handlePossibleNavigation);
+  window.addEventListener('state-navigateend', handlePossibleNavigation); // mobile YouTube
   window.addEventListener('popstate', handlePossibleNavigation);
   window.setInterval(handlePossibleNavigation, 1500);
 

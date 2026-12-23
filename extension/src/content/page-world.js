@@ -10,6 +10,10 @@
  * 3. Screen-Off Safe YouTube SPA Navigation (`loadVideoById` / `yt-navigate`) +
  *    Silent Audio Keep-Alive Pulse across track transitions so Firefox Android
  *    never drops the background audio wake-lock between videos.
+ * 4. Per-video volume boost: a Web Audio gain on the current video only. It drops back to
+ *    normal the instant anything else loads (next video, ad), before that audio is heard.
+ * 5. Player info: which video the player is really on, its title, and YouTube's own loudness
+ *    measurement for it.
  */
 
 (function initNextQueuePageWorld() {
@@ -30,6 +34,7 @@
   // visibility override from ever affecting non-media/banking/SSO pages.
   let backgroundPlayFixEnabled = false;
   let isPlayerTab = false;
+  let isBoundTab = false; // the queue plays in this tab, even if it is on another video right now
   let hasNext = false;
   let hasPrev = false;
   let autoUnmuteUntil = 0;
@@ -448,21 +453,19 @@
 
   function applyQueueMediaSessionHandlers() {
     if (!origSetActionHandler) return;
-    try {
-      if (isPlayerTab) {
-        origSetActionHandler('nexttrack', hasNext ? () => postMediaAction('next') : null);
-        origSetActionHandler('previoustrack', hasPrev ? () => postMediaAction('prev') : null);
-      } else {
-        if (siteHandlers.has('nexttrack')) {
-          origSetActionHandler('nexttrack', siteHandlers.get('nexttrack'));
-        }
-        if (siteHandlers.has('previoustrack')) {
-          origSetActionHandler('previoustrack', siteHandlers.get('previoustrack'));
-        }
+    // The queue owns "next"/"previous" on the lock screen only while it has somewhere to go.
+    // Otherwise the site's own buttons keep working.
+    const wire = (action, ours) => {
+      try {
+        if (ours) origSetActionHandler(action, () => postMediaAction(action === 'nexttrack' ? 'next' : 'prev'));
+        else if (siteHandlers.has(action)) origSetActionHandler(action, siteHandlers.get(action));
+        else origSetActionHandler(action, null);
+      } catch {
+        // Action not supported here
       }
-    } catch {
-      // Ignore
-    }
+    };
+    wire('nexttrack', isBoundTab && hasNext);
+    wire('previoustrack', isBoundTab && hasPrev);
   }
 
   function postMediaAction(action) {
@@ -474,7 +477,7 @@
     try {
       mediaSession.setActionHandler = function patchedSetActionHandler(action, handler) {
         siteHandlers.set(action, handler);
-        if (isPlayerTab && (action === 'nexttrack' || action === 'previoustrack')) {
+        if (isBoundTab && (action === 'nexttrack' || action === 'previoustrack')) {
           applyQueueMediaSessionHandlers();
           return;
         }
@@ -483,6 +486,239 @@
     } catch {
       // Ignore
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. Per-video volume boost
+  // -------------------------------------------------------------------------
+  const MAX_BOOST = 4;
+  // Limiter: catches peaks the gain pushes past full scale, so boosted speech gets louder
+  // instead of distorting.
+  const LIMIT_THRESHOLD = -3;
+  const LIMIT_RATIO = 20;
+  // DynamicsCompressorNode adds its own make-up gain (spec: (1 / full-range gain) ^ 0.6).
+  // Cancel it, or 200% would really be about 240%.
+  const MAKEUP_CANCEL = 10 ** ((0.6 * (LIMIT_THRESHOLD - LIMIT_THRESHOLD / LIMIT_RATIO)) / 20);
+
+  let audioCtx = null;
+  const boostGraphs = new WeakMap(); // <video> -> { gain, limiter, trim }
+  const watchedMedia = new WeakSet();
+  let sourceLoads = 0; // counts new sources, to notice a switch while a boost is starting up
+  let boost = { el: null, key: '', gain: 1 };
+  let lastBoostRequest = 0;
+
+  function isYouTubePage() {
+    return /(^|\.)youtube(-nocookie)?\.com$/i.test(location.hostname);
+  }
+
+  function getVideoIdFromLocation() {
+    const v = new URLSearchParams(location.search).get('v');
+    if (location.pathname === '/watch' && v) return v;
+    const m = location.pathname.match(/^\/(?:shorts|embed|live)\/([\w-]{6,15})/);
+    return m ? m[1] : '';
+  }
+
+  function getYouTubeInfo() {
+    const player = getYouTubePlayer();
+    if (!player) return null;
+    try {
+      const data = typeof player.getVideoData === 'function' ? player.getVideoData() : null;
+      const response = typeof player.getPlayerResponse === 'function' ? player.getPlayerResponse() : null;
+      const audio = response?.playerConfig?.audioConfig;
+      const videoId = data?.video_id || '';
+      const sameVideo = !response?.videoDetails?.videoId || response.videoDetails.videoId === videoId;
+      return {
+        videoId,
+        title: data?.title || '',
+        author: data?.author || '',
+        // How far below (-) or above (+) YouTube's normal level this video was mastered. YouTube
+        // turns loud ones down but never turns quiet ones up.
+        loudnessDb: sameVideo && Number.isFinite(audio?.loudnessDb) ? audio.loudnessDb : null,
+        playability: response?.playabilityStatus?.status || '',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function isAdShowing() {
+    const player = isYouTubePage() ? getYouTubePlayer() : null;
+    return Boolean(
+      player && (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')),
+    );
+  }
+
+  /** Identity of what an element is playing. A boost only ever applies to the key it was set on. */
+  function getMediaKey(el) {
+    if (isYouTubePage()) {
+      const inUrl = getVideoIdFromLocation();
+      const inPlayer = getYouTubeInfo()?.videoId || '';
+      if (inUrl && inPlayer && inUrl !== inPlayer) return ''; // mid-transition
+      if (inUrl || inPlayer) return `yt:${inUrl || inPlayer}`;
+    }
+    return `${location.origin}${location.pathname}${location.search}|${el.currentSrc || ''}`;
+  }
+
+  function findBoostTarget() {
+    const ytVideo = isYouTubePage() ? getYouTubePlayer()?.querySelector('video') : null;
+    if (ytVideo) return ytVideo;
+    const all = Array.from(document.querySelectorAll('video, audio')).filter((m) => m.currentSrc);
+    const area = (m) => m.clientWidth * m.clientHeight;
+    return all.sort((a, b) => a.paused - b.paused || a.muted - b.muted || area(b) - area(a))[0] || null;
+  }
+
+  /** Routing a protected or cross-site stream through Web Audio would silence it. Never risk it. */
+  function whyNotBoostable(el) {
+    if (!el) return 'no-media';
+    if (boostGraphs.has(el)) return '';
+    if (el.mediaKeys || el.srcObject) return 'protected';
+    const src = el.currentSrc || '';
+    if (!src) return 'no-media';
+    if (/^(blob|data):/i.test(src)) return '';
+    try {
+      if (new URL(src, location.href).origin === location.origin) return '';
+    } catch {
+      return 'protected';
+    }
+    return el.crossOrigin !== null ? '' : 'protected';
+  }
+
+  async function ensureBoostGraph(el) {
+    const existing = boostGraphs.get(el);
+    if (existing) return existing;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!audioCtx || audioCtx.state === 'closed') audioCtx = new AudioCtx();
+    // Once connected, the video is only audible through this context, so make sure it really
+    // runs before handing the sound over.
+    await Promise.race([
+      audioCtx.resume().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]);
+    if (audioCtx.state !== 'running') return null;
+    if (boostGraphs.has(el)) return boostGraphs.get(el);
+    try {
+      const source = audioCtx.createMediaElementSource(el);
+      const gain = audioCtx.createGain();
+      const limiter = audioCtx.createDynamicsCompressor();
+      const trim = audioCtx.createGain();
+      limiter.knee.value = 0;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.2;
+      source.connect(gain).connect(limiter).connect(trim).connect(audioCtx.destination);
+      const graph = { gain, limiter, trim, applied: 0 };
+      boostGraphs.set(el, graph);
+      return graph;
+    } catch {
+      return null; // The site already routes this element through its own audio graph
+    }
+  }
+
+  function setGraphGain(graph, value, { instant = false } = {}) {
+    if (graph.applied === value) return;
+    graph.applied = value;
+    const now = audioCtx.currentTime;
+    const boosted = value > 1;
+    graph.limiter.threshold.value = boosted ? LIMIT_THRESHOLD : 0;
+    graph.limiter.ratio.value = boosted ? LIMIT_RATIO : 1;
+    graph.trim.gain.value = boosted ? MAKEUP_CANCEL : 1;
+    graph.gain.gain.cancelScheduledValues(now);
+    if (instant) graph.gain.gain.setValueAtTime(value, now);
+    else graph.gain.gain.setTargetAtTime(value, now, 0.04);
+  }
+
+  /** Re-check that the boost still belongs to what is playing; drop it if not. */
+  function syncBoost(el) {
+    const graph = boostGraphs.get(el);
+    if (!graph) return;
+    const active = boost.el === el && boost.gain > 1;
+    if (active && isAdShowing()) {
+      setGraphGain(graph, 1, { instant: true }); // ads stay at normal volume; boost resumes after
+      return;
+    }
+    if (active && getMediaKey(el) !== boost.key) {
+      clearBoost();
+      return;
+    }
+    setGraphGain(graph, active ? boost.gain : 1);
+  }
+
+  function clearBoost() {
+    const { el, gain } = boost;
+    boost = { el: null, key: '', gain: 1 };
+    const graph = el && boostGraphs.get(el);
+    if (graph) setGraphGain(graph, 1, { instant: true });
+    if (gain > 1) postBoostState();
+  }
+
+  function watchMedia(el) {
+    if (watchedMedia.has(el)) return;
+    watchedMedia.add(el);
+    // New source loading into this element: back to normal volume before any of it is heard.
+    const onNewSource = () => {
+      sourceLoads += 1;
+      const graph = boostGraphs.get(el);
+      if (graph) setGraphGain(graph, 1, { instant: true });
+    };
+    el.addEventListener('emptied', onNewSource, true);
+    el.addEventListener('loadstart', onNewSource, true);
+    const resync = () => {
+      if (audioCtx && audioCtx.state !== 'running' && boostGraphs.has(el)) audioCtx.resume().catch(() => {});
+      syncBoost(el);
+    };
+    for (const name of ['play', 'playing', 'timeupdate']) el.addEventListener(name, resync, true);
+    const player = isYouTubePage() ? getYouTubePlayer() : null;
+    if (player) {
+      new MutationObserver(() => syncBoost(el)).observe(player, {
+        attributes: true,
+        attributeFilter: ['class'],
+      });
+    }
+  }
+
+  async function requestBoost(rawGain) {
+    const gain = Math.min(MAX_BOOST, Math.max(1, Number(rawGain) || 1));
+    const el = findBoostTarget();
+    if (gain <= 1) {
+      lastBoostRequest += 1;
+      clearBoost();
+      postBoostState();
+      return;
+    }
+    const reason = whyNotBoostable(el);
+    if (reason) {
+      postBoostState(reason);
+      return;
+    }
+    watchMedia(el);
+    const key = getMediaKey(el);
+    const request = (lastBoostRequest += 1);
+    const loadsBefore = sourceLoads;
+    const graph = key ? await ensureBoostGraph(el) : null;
+    if (request !== lastBoostRequest) return; // the slider moved on
+    if (!graph) {
+      postBoostState('unavailable');
+      return;
+    }
+    if (getMediaKey(el) !== key || sourceLoads !== loadsBefore) {
+      postBoostState(); // another video started while we were setting up
+      return;
+    }
+    boost = { el, key, gain };
+    syncBoost(el);
+    postBoostState();
+  }
+
+  function postBoostState(error = '') {
+    postToPage({ channel: CHANNEL, from: 'page', type: 'BOOST_STATE', gain: boost.gain, error });
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. Player info for the content script
+  // -------------------------------------------------------------------------
+  function postPlayerInfo() {
+    const info = isYouTubePage() ? getYouTubeInfo() : null;
+    postToPage({ channel: CHANNEL, from: 'page', type: 'PLAYER_INFO', info });
   }
 
   window.addEventListener('message', (event) => {
@@ -495,6 +731,7 @@
       if (typeof data.isPlayerTab === 'boolean') {
         isPlayerTab = data.isPlayerTab;
       }
+      isBoundTab = Boolean(data.isBoundTab);
       if (typeof data.hasNext === 'boolean') {
         hasNext = data.hasNext;
       }
@@ -512,6 +749,13 @@
       startTransitionKeepAlive(12000);
     } else if (data.type === 'STOP_KEEPALIVE') {
       stopTransitionKeepAlive();
+    } else if (data.type === 'BOOST_SET') {
+      requestBoost(data.gain);
+    } else if (data.type === 'BOOST_CHECK') {
+      if (boost.el) syncBoost(boost.el);
+      postBoostState();
+    } else if (data.type === 'GET_INFO') {
+      postPlayerInfo();
     } else if (data.type === 'SPA_NAVIGATE_YT') {
       spaNavigateYouTube(data.videoId, data.requestId);
     }

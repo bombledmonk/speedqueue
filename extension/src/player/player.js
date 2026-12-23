@@ -1,11 +1,10 @@
 import { classifyDirectMediaUrl, formatDuration, parseHttpUrl } from '../shared/media-utils.js';
-import { DEFAULT_PLAYLIST_ID, getActivePlaylist, getCurrentItem } from '../shared/queue-store.js';
+import { DEFAULT_PLAYLIST_ID, getActivePlaylist, getCurrentItem, peekNextItem } from '../shared/queue-store.js';
 
 const RATES = [1.0, 1.5, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0];
 const FALLBACK_THUMB = '../../icons/icon-128.png';
 
-const params = new URLSearchParams(location.search);
-let requestedItemId = params.get('itemId');
+let ownTabId = null;
 
 let currentState = null;
 let loadedDirectItemId = null;
@@ -28,6 +27,7 @@ const el = {
   stageThumb: document.getElementById('stage-thumb'),
   stageTitle: document.getElementById('stage-title'),
   stageAuthor: document.getElementById('stage-author'),
+  stageEyebrow: document.getElementById('stage-eyebrow'),
   btnJumpTab: document.getElementById('btn-jump-tab'),
   btnMediaTabTop: document.getElementById('btn-media-tab-top'),
 
@@ -67,6 +67,7 @@ const el = {
   setThumbBtns: document.getElementById('set-thumb-btns'),
   setUpNextCountdown: document.getElementById('set-upnext-countdown'),
   setFloatingPill: document.getElementById('set-floating-pill'),
+  setPageControls: document.getElementById('set-page-controls'),
   setAutoRemove: document.getElementById('set-auto-remove'),
   setResumePos: document.getElementById('set-resume-pos'),
   setNativeDirect: document.getElementById('set-native-direct'),
@@ -185,15 +186,36 @@ function pushDirectProgress(force = false) {
   }).catch(() => {});
 }
 
+/** What is actually playing: usually the queue's current item, but not always. */
+function getNowPlaying(state) {
+  const current = getCurrentItem(state);
+  const detour = state.playback.detour;
+  if (!detour) return { item: current, inQueue: true };
+  return {
+    item: { ...detour, title: detour.title || 'Video', duration: state.playback.duration || 0 },
+    inQueue: false,
+  };
+}
+
+function getUpNextId(state) {
+  const url = state.playback.detour?.url || getCurrentItem(state)?.url || '';
+  return peekNextItem(state, url)?.id || null;
+}
+
 function loadDirectItemIfNeeded(state) {
   const current = getCurrentItem(state);
   const directType = current ? classifyDirectMediaUrl(current.url) : null;
 
-  // Only take over native playback when this tab was opened for a direct item OR current item is direct media
-  if (!current || !directType || (!requestedItemId && loadedDirectItemId !== current.id)) {
+  // Only the tab the queue plays in makes sound. Any other open copy of this page is a remote.
+  if (!current || !directType || ownTabId === null || state.playerTabId !== ownTabId) {
     el.directStage.classList.add('hidden');
     el.btnPip.classList.add('hidden');
-    activeMediaEl = null;
+    if (activeMediaEl) {
+      const old = activeMediaEl;
+      activeMediaEl = null; // first, so its pause is not reported as the new item's
+      old.pause();
+      loadedDirectItemId = null;
+    }
     return;
   }
 
@@ -253,7 +275,7 @@ function syncControlsUI() {
     : currentState.playback.currentTime || 0;
   const dur = activeMediaEl
     ? Number.isFinite(activeMediaEl.duration) ? activeMediaEl.duration : 0
-    : currentState.playback.duration || current?.duration || 0;
+    : currentState.playback.duration || (currentState.playback.detour ? 0 : current?.duration) || 0;
   const isPlaying = activeMediaEl
     ? !activeMediaEl.paused && !activeMediaEl.ended
     : Boolean(currentState.playback.isPlaying);
@@ -422,6 +444,8 @@ function renderSettings(state) {
   el.setThumbBtns.checked = Boolean(s.showThumbnailButtons);
   el.setUpNextCountdown.checked = Boolean(s.upNextCountdown);
   el.setFloatingPill.checked = Boolean(s.showFloatingPill);
+  el.setPageControls.checked = s.controlsPlacement !== 'floating';
+  el.setPageControls.disabled = !s.showFloatingPill;
   el.setAutoRemove.checked = Boolean(s.autoRemovePlayed);
   el.setResumePos.checked = Boolean(s.resumePosition);
   el.setNativeDirect.checked = Boolean(s.preferNativePlayerForDirectMedia);
@@ -448,7 +472,8 @@ function render(state) {
   }
 
   // Stage info + Media Tab jump targets (only when a real media tab is bound)
-  const current = getCurrentItem(state);
+  const { item: current, inQueue } = getNowPlaying(state);
+  const upNextId = getUpNextId(state);
   const pl = getActivePlaylist(state);
   const showMediaTabButton = Boolean(state.playerTabId) && !activeMediaEl;
 
@@ -458,10 +483,11 @@ function render(state) {
     el.btnMediaTabTop.setAttribute('aria-label', 'Switch to the tab playing your media');
   }
 
+  el.stageEyebrow.textContent = inQueue ? 'NOW PLAYING' : 'NOW PLAYING (NOT IN QUEUE)';
   if (current) {
     setImgSafe(el.stageThumb, current.thumbnail);
     el.stageTitle.textContent = current.title;
-    el.stageAuthor.textContent = current.author || current.domain;
+    el.stageAuthor.textContent = current.author || current.domain || '';
     el.btnJumpTab.classList.toggle('hidden', !showMediaTabButton);
   } else {
     setImgSafe(el.stageThumb, '');
@@ -495,11 +521,12 @@ function render(state) {
     const main = document.createElement('div');
     main.className = 'queue-main';
     main.addEventListener('click', async () => {
-      if (classifyDirectMediaUrl(item.url)) requestedItemId = item.id;
-      const res = await sendMsg({ type: 'SELECT_ITEM', id: item.id, focusTab: false });
+      const res = await sendMsg({ type: 'SELECT_ITEM', id: item.id, focusTab: false }).catch(() => null);
       if (res?.state) {
         render(res.state);
         if (!classifyDirectMediaUrl(item.url)) showToast('Playing in Media Tab');
+      } else {
+        showToast('Could not play item');
       }
     });
 
@@ -516,7 +543,8 @@ function render(state) {
     const sub = document.createElement('div');
     sub.className = 'sub';
     const dur = item.duration ? ` • ${formatDuration(item.duration)}` : '';
-    sub.textContent = `${item.author || item.domain}${dur}`;
+    const upNext = item.id === upNextId ? 'Up next • ' : '';
+    sub.textContent = `${upNext}${item.author || item.domain}${dur}`;
     meta.append(title, sub);
     main.append(thumb, meta);
 
@@ -605,16 +633,17 @@ const settingBindings = [
   [el.setThumbBtns, 'showThumbnailButtons'],
   [el.setUpNextCountdown, 'upNextCountdown'],
   [el.setFloatingPill, 'showFloatingPill'],
+  [el.setPageControls, 'controlsPlacement', 'page', 'floating'],
   [el.setAutoRemove, 'autoRemovePlayed'],
   [el.setResumePos, 'resumePosition'],
   [el.setNativeDirect, 'preferNativePlayerForDirectMedia'],
 ];
-for (const [checkbox, key] of settingBindings) {
+for (const [checkbox, key, onValue = true, offValue = false] of settingBindings) {
   if (!checkbox) continue;
   checkbox.addEventListener('change', async () => {
     const res = await sendMsg({
       type: 'UPDATE_SETTINGS',
-      patch: { [key]: checkbox.checked },
+      patch: { [key]: checkbox.checked ? onValue : offValue },
     }).catch(() => null);
     if (res?.state) {
       render(res.state);
@@ -844,6 +873,20 @@ el.btnClearAll.addEventListener('click', async () => {
 
 // Handle remote commands from background when this tab IS the player tab for direct media
 browser.runtime.onMessage.addListener((message) => {
+  if (message?.type === 'NEXTQUEUE_PING') {
+    return Promise.resolve({
+      ok: true,
+      playing: Boolean(activeMediaEl && !activeMediaEl.paused && !activeMediaEl.ended),
+    });
+  }
+  if (message?.type === 'NEXTQUEUE_PLAYER_ACTIVATE') {
+    // A different item arrives with the state update that follows and starts by itself.
+    if (activeMediaEl && message.autoplay && message.item?.id === loadedDirectItemId) {
+      if (message.restart || activeMediaEl.ended) activeMediaEl.currentTime = 0;
+      activeMediaEl.play().catch(() => el.autoplayBanner.classList.remove('hidden'));
+    }
+    return Promise.resolve({ ok: true });
+  }
   if (message?.type === 'NEXTQUEUE_STATE_UPDATED' && message.state) {
     render(message.state);
   }
@@ -887,11 +930,14 @@ browser.runtime.onMessage.addListener((message) => {
         break;
     }
   }
+  return undefined;
 });
 
 // Boot
-sendMsg({ type: 'GET_STATE' }).then((res) => {
-  if (res?.ok && res.state) {
-    render(res.state);
-  }
-});
+async function boot() {
+  ownTabId = (await browser.tabs.getCurrent().catch(() => null))?.id ?? null;
+  const res = await sendMsg({ type: 'GET_STATE' }).catch(() => null);
+  if (res?.ok && res.state) render(res.state);
+}
+
+boot();

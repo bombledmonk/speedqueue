@@ -1,0 +1,46 @@
+name: Real Firefox tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firefox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Install Firefox and a virtual sound card
+        run: |
+          npm run test:firefox:install
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pulseaudio
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=virtual
+          pactl set-default-sink virtual
+      - run: npm test
+      - run: npm run test:e2e
+      - name: Firefox tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 12
+        run: npm run test:firefox
+      - name: Look at live YouTube
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 4
+        run: node scripts/live-firefox.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: test-output
+          if-no-files-found: ignore

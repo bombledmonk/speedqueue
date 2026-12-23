@@ -27,8 +27,14 @@ Queue videos, music, and podcasts from **any website** (YouTube, Vimeo, SoundClo
   - Uses in-page SPA switching on YouTube (`yt-navigate` / `movie_player.loadVideoById`) so transitions keep live audio focus without full page reloads.
   - Built-in **Ad Guard** detects YouTube pre-roll/mid-roll ads so ads never trigger false skips.
 - **One-Tap `2×` Toggle & Faster Speed (`2.25×` → `4×`)**
-  - Compact floating Shadow DOM pill on video/audio pages: tap **`2×`** to toggle `1× ↔ 2×` instantly, or tap **`+`** to step through **`2.25× → 2.5× → 3× → 3.5× → 4×`**.
+  - Built into the page on YouTube (a slim row between the video and its title), or a small floating button on other sites: tap **`2×`** to toggle `1× ↔ 2×` instantly, or tap **`+`** to step through **`2.25× → 2.5× → 3× → 3.5× → 4×`**.
   - Resists sites that try to clamp speed back down and carries your speed into the next queued video.
+- **Volume Boost for One Quiet Video**
+  - Tap **Boost** to raise the volume of the video you are watching, up to 400%, with a limiter so peaks do not distort. It applies to that video only: the next video and ads always play at normal volume.
+  - On YouTube, a dot marks videos that were uploaded quieter than normal, and **Match normal** raises them by exactly the missing amount.
+- **A Queue That Follows What You Are Watching**
+  - The queue continues in the tab where your video just ended, also when that tab is in the background. If something else is still playing in another tab, a video ending on the side leaves the queue alone.
+  - Feed previews, Shorts, and muted or looping clips never start the queue.
 - **Screen-Off & Background Playback + Lock-Screen Controls**
   - Prevents sites from pausing audio/video when switching tabs, switching apps, or locking your phone screen.
   - Bridges `navigator.mediaSession` (`nexttrack` / `previoustrack`) so lock-screen, notification, and Bluetooth media buttons skip through your SpeedQueue playlist.
@@ -43,7 +49,7 @@ Queue videos, music, and podcasts from **any website** (YouTube, Vimeo, SoundClo
 
 ## Screenshots
 
-| Mobile Popup | Floating Pill & Up Next | Full-Screen Player |
+| Mobile Popup | On-Page Controls | Full-Screen Player |
 |---|---|---|
 | ![SpeedQueue Popup](docs/screenshots/popup-mobile.png) | ![SpeedQueue On-Page Overlay](docs/screenshots/overlay-mobile.png) | ![SpeedQueue Player](docs/screenshots/player-desktop.png) |
 
@@ -62,26 +68,29 @@ extension/
     ├── background/
     │   └── background.js         # MV3 event page controller, Player Tab & multi-tab sync
     ├── content/
-    │   ├── page-world.js         # MAIN world: Background Play Fix, SPA switcher, MediaSession
-    │   └── media-bridge.js       # Isolated world: `+` buttons, 5s Up Next, 2×–4× pill, Ad Guard
+    │   ├── page-world.js         # MAIN world: volume boost, Background Play Fix, SPA switcher, MediaSession
+    │   └── media-bridge.js       # Isolated world: on-page controls, `+` buttons, 5s Up Next, Ad Guard
     ├── popup/                    # Mobile-first & desktop extension popup UI
     └── player/                   # Built-in direct HTML5 media player & full-screen queue studio
 scripts/
 ├── generate-icons.js             # Pure-Node PNG icon generator
 ├── capture-screenshots.js        # Generates store/README screenshots via Playwright
-├── live-test.js                  # Live m.youtube.com integration test (real background + content scripts)
+├── live-firefox.js               # Checks the controls on live YouTube in real Firefox, saves screenshots
+├── install-test-firefox.js       # Downloads the private Firefox used by the tests
 ├── build-xpi.js                  # Copies built ZIP to dist/speedqueue-firefox.xpi
 └── serve-xpi.js                  # Optional LAN/Tailscale installer server for phone testing
 tests/
 ├── media-utils.test.js           # URL & metadata unit tests
 ├── queue-store.test.js           # Queue/playlist/repeat/sleep state machine unit tests
+├── queue-scenarios.test.js       # What plays next in every tricky situation
+├── firefox/                      # Real Firefox: several tabs, real media, volume boost, on-page controls
 ├── background-security.test.js   # Message privilege separation, probing, import & player-tab lifecycle tests
 └── e2e.test.js                   # Playwright mobile-viewport E2E browser test suite
 ```
 
 ### Security Model (Summary)
 
-- **Privilege separation:** `background.js` accepts UI/admin messages only from extension pages (`moz-extension://`); content scripts get a narrow allowlist (`GET_TAB_CONTEXT`, `ADD_TO_QUEUE`, `PLAY_NEXT`, `NEXT_TRACK`, `PREV_TRACK`, `REPORT_PROGRESS`, `SET_PLAYBACK_RATE`, `OPEN_FULL_PLAYER`). Content scripts cannot adopt/hijack an active player tab.
+- **Privilege separation:** `background.js` accepts UI/admin messages only from extension pages (`moz-extension://`); content scripts get a narrow allowlist (`GET_TAB_CONTEXT`, `ADD_TO_QUEUE`, `PLAY_NEXT`, `NEXT_TRACK`, `PREV_TRACK`, `REPORT_PROGRESS`, `MEDIA_PLAYING`, `CAN_ADVANCE`, `SET_PLAYBACK_RATE`, `OPEN_FULL_PLAYER`). A tab can only take the queue over from another when that other tab is not playing.
 - **Scoped tab sync:** queued-URL checkmarks are filtered to the current tab's site; Up Next/current metadata is only sent to the active player tab or pages that actually have media.
 - **Overlay hardening:** all extension overlays use closed Shadow DOM, button handlers require `event.isTrusted`, and `postMessage` uses `location.origin`.
 - **Scoped MAIN-world behavior:** `page-world.js` only enables the Background Play visibility override after the isolated content script confirms the page has real media (or is the active player tab); it is off on banking/SSO/non-media pages.
@@ -98,7 +107,9 @@ npm install
 npm test          # Fast unit + background-security tests (no browser needed)
 npm run test:e2e  # Playwright mobile-viewport E2E suite (mocked m.youtube.com fixture)
 npm run test:all  # All deterministic tests (unit + security + Playwright E2E)
-npm run test:live # Live integration test against real m.youtube.com (needs network + Chrome/Edge)
+npm run test:firefox:install  # Once: download a private Firefox for the tests
+npm run test:firefox          # Real Firefox with the real extension: multi-tab, boost, controls
+npm run test:live # Check the on-page controls on live YouTube in real Firefox
 npm run lint      # Validate manifest & code via web-ext lint
 npm run build     # Build ZIP + XPI, ensure local installer server is running, print phone URLs
 npm run serve     # Run the LAN/Tailscale installer server in the foreground (port 8787)
@@ -122,7 +133,7 @@ The server reads the newest SpeedQueue artifact from `dist/` on every request, s
 
 > **Note:** Local builds are unsigned. Firefox Nightly/Beta/Developer/Iceraven can install them directly (or via the Debug menu → *Install extension from file*). Stable Firefox for Android needs a Mozilla-signed build — upload the `.zip` to AMO, or place a signed `.xpi` in `dist/` and the installer page will serve it automatically.
 
-> **Testing note:** `test:live` drives the actual `page-world.js`, `media-bridge.js`, and `background.js` logic against live mobile YouTube in a 390×844 Chromium viewport. It catches real-router issues that synthetic mocks miss (stale metadata, missing suggested videos, YouTube CSP). See [docs/TESTING.md](docs/TESTING.md) for the full layered testing strategy and real-device checklist.
+> **Testing note:** the real-Firefox tests also run on every push (GitHub Actions), with screenshots of live YouTube attached to each run. See [docs/TESTING.md](docs/TESTING.md) for the full layered testing strategy and real-device checklist.
 
 For Firefox Add-ons (AMO) submission notes and ready-to-paste store copy, see [AMO_LISTING.md](AMO_LISTING.md).
 
