@@ -991,7 +991,8 @@
       return;
     }
     if (!settings.autoAdvance || !nextItem || Date.now() - urlSince < 5000) return;
-    if (primaryMedia && !primaryMedia.paused) return;
+    // (an element without any video in it still counts as "not paused" once play() was called)
+    if (primaryMedia && !primaryMedia.paused && primaryMedia.readyState >= 2) return;
     showThumbnailToast('Skipped a video that is not available');
     triggerAdvanceToQueue(true);
   }
@@ -1705,6 +1706,7 @@
       root.append(refs.dot);
       onTap(refs.dot, () => {
         pillCollapsed = false;
+        thumbToastHost?.remove(); // it would cover the panel
         renderControls();
       });
       onTap(refs.collapse, () => {
