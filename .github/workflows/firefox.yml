@@ -33,10 +33,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 12
         run: npm run test:firefox
-      - name: Look at live YouTube
+      - name: Look at the live sites
         if: always()
         continue-on-error: true
-        timeout-minutes: 4
+        timeout-minutes: 6
         run: node scripts/live-firefox.js
       - uses: actions/upload-artifact@v4
         if: always()

@@ -4,7 +4,7 @@
  * and seamlessly persisted to browser.storage.local in MV3.
  */
 
-import { canonicalizeUrl, createQueueItem, extractYouTubeId } from './media-utils.js';
+import { canonicalizeUrl, createQueueItem, extractReel, extractYouTubeId } from './media-utils.js';
 
 export const STATE_VERSION = 1;
 export const DEFAULT_PLAYLIST_ID = 'up_next';
@@ -282,7 +282,7 @@ export function getCurrentItem(state) {
 }
 
 /**
- * Is rawUrl showing the same media as this item? YouTube compares by video ID; everything
+ * Is rawUrl showing the same media as this item? YouTube and reels compare by ID; everything
  * else by origin + path (query tokens and redirects may differ).
  */
 export function urlMatchesItem(item, rawUrl) {
@@ -290,6 +290,9 @@ export function urlMatchesItem(item, rawUrl) {
   const itemYt = extractYouTubeId(item.url);
   const urlYt = extractYouTubeId(rawUrl);
   if (itemYt || urlYt) return Boolean(itemYt && urlYt && itemYt === urlYt);
+  if (extractReel(item.url) || extractReel(rawUrl)) {
+    return canonicalizeUrl(item.url) === canonicalizeUrl(rawUrl);
+  }
   try {
     const a = new URL(item.url);
     const b = new URL(rawUrl);

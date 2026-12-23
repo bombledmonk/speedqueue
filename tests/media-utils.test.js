@@ -5,6 +5,7 @@ import {
   classifyDirectMediaUrl,
   cleanMediaTitle,
   createQueueItem,
+  extractReel,
   extractYouTubeId,
   formatDuration,
   isKnownMediaUrl,
@@ -27,6 +28,32 @@ test('canonicalizeUrl strips tracking parameters and YouTube playlist hijack par
 
   const podcast = canonicalizeUrl('https://cdn.example.com/ep1.mp3?utm_source=twitter&id=9#top');
   assert.equal(podcast, 'https://cdn.example.com/ep1.mp3?id=9');
+});
+
+test('every address of a reel is the same item; feeds and profiles are not reels', () => {
+  const ig = 'https://www.instagram.com/reel/DhGLcCMAmvO/';
+  for (const u of [
+    'https://www.instagram.com/reels/DhGLcCMAmvO/?igsh=abc',
+    'https://instagram.com/anna.b/reel/DhGLcCMAmvO/',
+    ig,
+  ]) {
+    assert.equal(canonicalizeUrl(u), ig);
+    assert.equal(isKnownMediaUrl(u), true);
+  }
+  assert.equal(normalizePlaybackUrl(ig), 'https://www.instagram.com/reels/DhGLcCMAmvO/');
+  assert.equal(
+    canonicalizeUrl('https://m.facebook.com/reel/2186194275652189/?ref=x'),
+    'https://www.facebook.com/reel/2186194275652189/',
+  );
+  for (const u of [
+    'https://www.instagram.com/reels/',
+    'https://www.instagram.com/reels/audio/12345678/',
+    'https://www.instagram.com/instagram/reels/',
+    'https://www.facebook.com/reel/',
+    'https://notinstagram.com/reel/DhGLcCMAmvO/',
+  ]) {
+    assert.equal(extractReel(u), null, u);
+  }
 });
 
 test('normalizePlaybackUrl keeps music.youtube.com host for YT Music', () => {

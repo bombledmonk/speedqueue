@@ -6,7 +6,7 @@
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EXT_BASE, Firefox, sleep, waitFor } from './harness.js';
-import { HOME, HOSTS, SOUND_URL, serve, vid, watch } from './site.js';
+import { HOME, HOSTS, SOUND_URL, reel, serve, vid, watch } from './site.js';
 
 let fx;
 let remote; // an extension page we use to read state and to press "popup" buttons
@@ -296,6 +296,18 @@ describe('things that must never start the queue', () => {
     assert.ok((await log(tab)).includes('shorts:S ended'));
   });
 
+  test('Instagram reels, even long ones with the sound on', async () => {
+    await queue('A');
+    const tab = await open('https://www.instagram.com/reels/');
+    await tab.eval(() => {
+      document.querySelector('video').muted = false;
+    });
+    await sleep(1200);
+    await nearlyFinish(tab);
+    await quiet(tab);
+    assert.ok((await log(tab)).some((l) => l.endsWith(' ended')));
+  });
+
   test('muted, looping and short clips on other sites', async () => {
     await queue('A');
     for (const q of ['muted&seconds=31', 'loop&seconds=31', 'seconds=4']) {
@@ -309,6 +321,23 @@ describe('things that must never start the queue', () => {
 });
 
 describe('modes', () => {
+  test('a queued reel plays with sound, then the queue moves on', async () => {
+    await send({ type: 'ADD_TO_QUEUE', item: { url: reel(1), title: 'Giraffe' } });
+    await queue('A');
+    await send({ type: 'SELECT_ITEM', focusTab: true, id: (await getState()).playlists[0].items[0].id });
+    const tab = await waitFor(async () => (await fx.tabs()).find((t) => t.currentUrl.includes('instagram.com/reels/DhPyk6Yirf9')), {
+      label: 'the reel to open',
+    });
+    await waitFor(
+      () => tab.eval(() => { const v = document.querySelector('video'); return !v.paused && !v.muted && v.currentTime > 0.5; }),
+      { label: 'the reel to play with sound' },
+    );
+    await sleep(800);
+    await nearlyFinish(tab);
+    await waitFor(async () => (await tab.url()).includes(vid('A')), { label: 'the next video' });
+    await plays(tab, 'A');
+  });
+
   test('a real video on another site continues into the queue', async () => {
     await queue('A');
     const tab = await open('https://news.example.com/story');

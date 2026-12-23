@@ -33,12 +33,12 @@ Use this layer for interaction regressions and UI/state edge cases. It is fast, 
 
 `tests/firefox/` installs the real extension in a real Firefox (driven over WebDriver BiDi, no extra dependencies) and plays real audio on a stand-in YouTube served at the real URLs. Run `npm run test:firefox:install` once first. These also run on every push in GitHub Actions.
 
-- `queue.test.js`: landing on a video, wandering off mid-queue, playing in a background tab while browsing in another, videos on the side, paused and closed player tabs, feed previews, Shorts, muted clips, ads, unavailable videos, reloads, repeat, sleep timer, podcast files.
-- `controls.test.js`: where the on-page controls sit, and the volume boost measured on the actual audio output: right loudness, right pitch at 2×, never carried into the next video or an ad. Also runs with autoplay blocked, as in stock Firefox for Android.
+- `queue.test.js`: landing on a video, wandering off mid-queue, playing in a background tab while browsing in another, videos on the side, paused and closed player tabs, feed previews, Shorts, reels, muted clips, ads, unavailable videos, reloads, repeat, sleep timer, podcast files.
+- `controls.test.js`: where the on-page controls sit, and the volume boost measured on the actual audio output: right loudness, right pitch at 2×, never carried into the next video or an ad. Shorts and reels: the button above Like, queueing the reel on screen although Instagram's address bar still shows the first one, boost on Instagram's files. Also runs with autoplay blocked, as in stock Firefox for Android.
 
-## 3b. Live YouTube (`npm run test:live`)
+## 3b. Live sites (`npm run test:live`)
 
-`scripts/live-firefox.js` opens the real site in real Firefox (phone and desktop), checks that the controls find their place, and saves screenshots to `test-output/`. YouTube changes its layout now and then; this is how to notice.
+`scripts/live-firefox.js` opens YouTube, Shorts, Instagram reels and a Facebook reel (desktop only, signed out) in real Firefox, checks that the controls find their place, and saves screenshots to `test-output/`. The sites change their layout now and then; this is how to notice.
 
 ## 4. Real Firefox Android smoke checklist (manual / device)
 
@@ -52,8 +52,9 @@ Some things cannot be fully automated on a headless Windows machine: Firefox for
 6. **Speed & settings:** `2×` toggle, `+` up to `4×`, popup settings toggles (Background Play Fix, Up Next countdown, Thumbnail `+` buttons), sleep timer.
 7. **Popup open full queue:** tapping "Open Full Queue" opens the queue page (or shows a toast if the browser refuses to open a tab).
 
-8. **Volume boost:** boost a quiet video, lock the screen (sound must keep going), let the next video start (normal volume).
-9. **Two tabs:** play the queue in one tab, browse in another; the notification must keep controlling the queue tab, and next/previous there must move the queue.
+8. **Shorts and reels:** in YouTube Shorts and, signed in, Instagram and Facebook reels: the button sits above Like, + Queue adds the clip on screen, and swiping on resets the volume.
+9. **Volume boost:** boost a quiet video, lock the screen (sound must keep going), let the next video start (normal volume).
+10. **Two tabs:** play the queue in one tab, browse in another; the notification must keep controlling the queue tab, and next/previous there must move the queue.
 
 If a device issue appears, capture: browser version, exact page/site, what was tapped, whether audio was playing with screen off, and console logs from remote debugging.
 

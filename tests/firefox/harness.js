@@ -376,6 +376,10 @@ export class Firefox {
               name: 'content-type',
               value: { type: 'string', value: out.type || 'text/html; charset=utf-8' },
             },
+            ...Object.entries(out.headers || {}).map(([name, value]) => ({
+              name,
+              value: { type: 'string', value },
+            })),
           ],
           body: out.base64
             ? { type: 'base64', value: out.base64 }

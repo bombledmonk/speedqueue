@@ -78,6 +78,7 @@
   let countdownCancelledForUrl = '';
   let appliedResumeForUrl = '';
   let transitionLockUntil = 0;
+  let loadedSinceLock = false; // the next video has replaced the one that just ended
   let autoplayDeadline = 0;
   let autoplayRetryTimer = null;
   let autoplayStartedForUrl = '';
@@ -129,6 +130,24 @@
     return null;
   }
 
+  /** Same as extractReel() in media-utils.js: { site, id } of an Instagram or Facebook reel. */
+  function extractReel(rawUrl) {
+    try {
+      const u = new URL(rawUrl, location.href);
+      if (isHostOrSubdomain(u.hostname, 'instagram.com')) {
+        const m = u.pathname.match(/^\/(?:[\w.]+\/)?reels?\/([\w-]{8,40})(?:\/|$)/);
+        return m ? { site: 'instagram', id: m[1] } : null;
+      }
+      if (isHostOrSubdomain(u.hostname, 'facebook.com')) {
+        const m = u.pathname.match(/^\/reels?\/(\d{6,25})(?:\/|$)/);
+        return m ? { site: 'facebook', id: m[1] } : null;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   function canonicalizeLocalUrl(rawUrl) {
     try {
       const u = new URL(rawUrl, location.href);
@@ -139,6 +158,8 @@
         clean.searchParams.set('v', ytId);
         return clean.toString();
       }
+      const reel = extractReel(u.toString());
+      if (reel) return `https://www.${reel.site}.com/reel/${reel.id}/`;
       u.hash = '';
       return u.toString();
     } catch {
@@ -151,7 +172,7 @@
     try {
       const u = new URL(href, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-      if (extractYouTubeId(u.toString())) return true;
+      if (extractYouTubeId(u.toString()) || extractReel(u.toString())) return true;
       if (DIRECT_MEDIA_RE.test(u.pathname)) return true;
       const host = u.hostname.toLowerCase();
       if (isHostOrSubdomain(host, 'vimeo.com') && /^\/\d{5,}/.test(u.pathname)) return true;
@@ -179,6 +200,9 @@
     const currentYt = extractYouTubeId(currentItem.url);
     const pageYt = extractYouTubeId(location.href);
     if (currentYt || pageYt) return Boolean(currentYt && pageYt && currentYt === pageYt);
+    if (extractReel(currentItem.url) || isReelsPage()) {
+      return canonicalizeLocalUrl(currentItem.url) === canonicalizeLocalUrl(getMediaUrl());
+    }
     try {
       const cur = new URL(currentItem.url);
       const page = new URL(location.href);
@@ -188,8 +212,102 @@
     }
   }
 
+  // ---- Swipe feeds: YouTube Shorts, Instagram and Facebook reels ----
   function isShortsPage() {
-    return /^\/shorts\//.test(location.pathname);
+    return isYouTubeHost(location.hostname) && /^\/shorts(\/|$)/.test(location.pathname);
+  }
+
+  function isReelsPage() {
+    return (
+      (isHostOrSubdomain(location.hostname, 'instagram.com') ||
+        isHostOrSubdomain(location.hostname, 'facebook.com')) &&
+      /^\/(?:[\w.]+\/)?reels?(\/|$)/.test(location.pathname)
+    );
+  }
+
+  function isSwipeFeed() {
+    return isShortsPage() || isReelsPage();
+  }
+
+  /** The clip being watched: the one across the middle of the screen. The feed preloads others. */
+  function findShortOnScreen() {
+    const middle = window.innerHeight / 2;
+    return (
+      Array.from(document.querySelectorAll('video')).find((v) => {
+        const r = v.getBoundingClientRect();
+        return (
+          r.width >= 150 && r.top < middle && r.bottom > middle && r.left < window.innerWidth && r.right > 0 &&
+          Boolean(v.currentSrc || v.src || v.readyState > 0)
+        );
+      }) || null
+    );
+  }
+
+  /** Instagram's numeric media id written in base 64 is the code in the reel's address. */
+  function instagramCode(mediaId) {
+    const digits = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    let n = BigInt(mediaId);
+    let code = '';
+    while (n > 0n) {
+      code = digits[Number(n % 64n)] + code;
+      n /= 64n;
+    }
+    return code;
+  }
+
+  /** Walk up from a clip through the elements that belong to it alone, not to its neighbours. */
+  function* clipAncestors(video) {
+    for (let n = video?.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (n.querySelectorAll('video').length > 1) return;
+      yield n;
+    }
+  }
+
+  /**
+   * Address of the reel on screen. Mobile Instagram leaves the first reel's address in the
+   * address bar while you swipe, so its own page markup is asked first.
+   */
+  function getReelUrl() {
+    if (isHostOrSubdomain(location.hostname, 'instagram.com')) {
+      for (const n of clipAncestors(findShortOnScreen())) {
+        const mark = n.querySelector('[id^="clipsoverlayPOLARIS_"], [data-instancekey^="id-vpuid-"]');
+        if (!mark) continue;
+        const id =
+          mark.id.match(/^clipsoverlayPOLARIS_(\d{15,20})$/)?.[1] ||
+          mark.dataset.instancekey?.match(/^id-vpuid-(?:POLARIS_)?(\d{15,20})[0-9a-f]{8}-/)?.[1];
+        if (id) return `https://www.instagram.com/reel/${instagramCode(id)}/`;
+        break;
+      }
+    }
+    return location.href;
+  }
+
+  /** Who posted the reel on screen and what they wrote. Page metadata does not follow swipes. */
+  function getReelInfo(video) {
+    const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    let author = '';
+    let caption = '';
+    for (const n of clipAncestors(video)) {
+      const link = Array.from(n.querySelectorAll('a[href$="/reels/"]')).find((a) =>
+        /^\/[\w.]+\/reels\/$/.test(a.getAttribute('href')),
+      );
+      const heading = isHostOrSubdomain(location.hostname, 'facebook.com') ? n.querySelector('h2') : null;
+      if (!link && !heading) continue;
+      author = link
+        ? link.getAttribute('href').split('/')[1]
+        : clean(document.createTreeWalker(heading, NodeFilter.SHOW_TEXT).nextNode()?.data);
+      for (const el of n.querySelectorAll('[dir="auto"]')) {
+        const text = clean(el.textContent);
+        if (heading?.contains(el) || text === author || text.length <= caption.length) continue;
+        if (!/\p{L}{2}/u.test(text)) continue; // like counts, separators
+        if (el.querySelector('[aria-hidden="true"]')) continue; // the shortened copy, with "... more"
+        caption = text;
+      }
+      break;
+    }
+    if (caption.length > 120) caption = `${caption.slice(0, 117).trimEnd()}…`;
+    const site = isHostOrSubdomain(location.hostname, 'instagram.com') ? 'Instagram' : 'Facebook';
+    return { title: caption || (author ? `Reel by ${author}` : `${site} reel`), author: author || site };
   }
 
   function isMiniplayerOpen() {
@@ -201,6 +319,7 @@
    * miniplayer, where a video keeps playing while you browse other pages.
    */
   function getMediaUrl() {
+    if (isReelsPage()) return getReelUrl();
     if (isYouTubeHost(location.hostname) && !extractYouTubeId(location.href) && isMiniplayerOpen()) {
       if (playerInfo?.videoId) return `https://m.youtube.com/watch?v=${playerInfo.videoId}`;
     }
@@ -211,20 +330,20 @@
    * Is this something the user chose to watch, so that the queue should continue after it?
    *
    * Everything else must never start the queue: muted previews that play while scrolling a feed
-   * (on mobile YouTube those run in the very same player as real videos), Shorts, looping
+   * (on mobile YouTube those run in the very same player as real videos), Shorts and reels, looping
    * background clips, and short muted ads on news sites.
    */
   function isDeliberateMedia(mediaEl) {
     if (!mediaEl) return false;
     if (isPlayerTab) return true;
-    if (isYouTubeHost(location.hostname)) {
-      return Boolean(extractYouTubeId(getMediaUrl())) && !isShortsPage();
-    }
+    if (isSwipeFeed()) return false;
+    if (isYouTubeHost(location.hostname)) return Boolean(extractYouTubeId(getMediaUrl()));
     if (mediaEl.loop || mediaEl.muted || mediaEl.volume === 0) return false;
     return Number.isFinite(mediaEl.duration) && mediaEl.duration >= 30;
   }
 
   function findPrimaryMediaElement() {
+    if (isSwipeFeed()) return findShortOnScreen();
     if (isYouTubeHost(location.hostname)) {
       // Off a video page, whatever is playing is a feed preview. Leave it alone entirely.
       if (!extractYouTubeId(location.href) && !isMiniplayerOpen()) return null;
@@ -265,6 +384,17 @@
   function extractPageMediaMetadata() {
     const mediaEl = findPrimaryMediaElement();
     const url = getMediaUrl();
+    if (isReelsPage()) {
+      return {
+        url,
+        ...getReelInfo(mediaEl),
+        thumbnail: /^https:/.test(mediaEl?.poster || '') ? mediaEl.poster : '',
+        duration: Number.isFinite(mediaEl?.duration) ? Math.floor(mediaEl.duration) : 0,
+        mediaType: 'video',
+        directMediaUrl: '', // the file's own address expires; the reel's page does not
+        hasMediaElement: Boolean(mediaEl),
+      };
+    }
     const ytId = extractYouTubeId(url);
     // After an in-page switch, YouTube's page metadata lags behind the video for a while (and
     // og: tags never update at all). Only the player itself says reliably what is on, so for
@@ -459,6 +589,7 @@
     const fromUrl = location.href;
     endedFiredForUrl = fromUrl;
     transitionLockUntil = Date.now() + 4500;
+    loadedSinceLock = false;
     hideUpNextCountdown();
     if (auto && sleepAtEnd) {
       // "Stop after this one": hold the site's own autoplay back too.
@@ -783,8 +914,14 @@
 
     applyMediaPreferences(mediaEl);
 
+    // Reels start muted. From the queue they should be heard, wherever Firefox allows it.
+    if (mediaEl.muted && isReelsPage() && navigator.getAutoplayPolicy?.(mediaEl) === 'allowed') {
+      mediaEl.muted = false;
+    }
+
     // Already actively playing with loaded data -> mission accomplished!
     if (!mediaEl.paused && !mediaEl.ended && mediaEl.readyState >= 2) {
+      if (mediaEl.muted && isReelsPage()) showThumbnailToast('Firefox started this reel muted. Tap it for sound');
       autoplayStartedForUrl = location.href;
       stopAutoplayLoop();
       removeTapToPlayOverlay();
@@ -878,8 +1015,9 @@
         if (countdownVisible) hideUpNextCountdown();
         return;
       }
-      // Once the new video is actively past 0.5s and < 4s, unlock transition guard early
-      if (mediaEl.currentTime > 0.5 && mediaEl.currentTime < 4 && !mediaEl.paused) {
+      // Once the new video is really playing, unlock the transition guard early. (Otherwise jumping
+      // straight to its end was ignored, and it started over instead of moving on.)
+      if (mediaEl.currentTime > 0.5 && (mediaEl.currentTime < 4 || loadedSinceLock) && !mediaEl.paused) {
         if (transitionLockUntil > Date.now()) transitionLockUntil = 0;
       }
       if (mediaEl.paused || mediaEl.seeking || !Number.isFinite(mediaEl.duration) || mediaEl.duration < 10) {
@@ -915,7 +1053,11 @@
     mediaEl.addEventListener('playing', onPlay);
     mediaEl.addEventListener('volumechange', onVolumeChange);
     // The same element moved on to another video
-    mediaEl.addEventListener('loadstart', handlePossibleNavigation);
+    const onLoadStart = () => {
+      loadedSinceLock = true;
+      handlePossibleNavigation();
+    };
+    mediaEl.addEventListener('loadstart', onLoadStart);
 
     mediaEl.__nqCleanup = () => {
       mediaEl.removeEventListener('ended', onEnded);
@@ -927,9 +1069,10 @@
       mediaEl.removeEventListener('timeupdate', onTimeUpdate);
       mediaEl.removeEventListener('playing', onPlay);
       mediaEl.removeEventListener('volumechange', onVolumeChange);
-      mediaEl.removeEventListener('loadstart', handlePossibleNavigation);
+      mediaEl.removeEventListener('loadstart', onLoadStart);
     };
 
+    if (isReelsPage()) recheckBoost(); // each reel is a separate element
     applyMediaPreferences(mediaEl);
     syncPageWorldConfig();
     if (isPlayerTab && Date.now() < autoplayDeadline) attemptAutoplay(mediaEl);
@@ -1378,12 +1521,14 @@
   // On-Page Controls: speed, volume boost, quick add, up next
   //
   // On YouTube these are part of the page: a slim row between the video and its title, plus a
-  // small Queue button in the top bar. Anywhere we do not know the layout (or if YouTube changes
+  // small Queue button in the top bar. In swipe feeds (Shorts, reels) they are one more button on
+  // top of the Like / Comment / Share column. Anywhere we do not know the layout (or if YouTube changes
   // it), the same controls fall back to a small floating dot that opens on tap.
   // -------------------------------------------------------------------------
   const FLOATING_HOST_ID = 'nextqueue-floating-pill-host';
   const PAGE_HOST_ID = 'speedqueue-page-controls';
   const HEADER_HOST_ID = 'speedqueue-header-button';
+  const SHORT_HOST_ID = 'speedqueue-short-button';
 
   function isSiteDisabled() {
     return Array.isArray(settings.disabledDomains) && settings.disabledDomains.includes(getDomain());
@@ -1413,8 +1558,11 @@
 
   /** Where the Queue button goes in the top bar: { parent, before }. */
   function findHeaderSlot() {
-    const mobile = document.querySelector('header.mobile-topbar-header');
-    if (isVisible(mobile)) {
+    // (YouTube is trying out a rebuilt bar on mobile Shorts: yt-top-bar-view-model)
+    const mobile = Array.from(
+      document.querySelectorAll('header.mobile-topbar-header, ytm-app > yt-top-bar-view-model'),
+    ).find(isVisible);
+    if (mobile) {
       const logo = mobile.querySelector(':scope > ytm-home-logo');
       return { parent: mobile, before: logo ? logo.nextSibling : null };
     }
@@ -1423,12 +1571,16 @@
     return null;
   }
 
-  /** 'page' | 'floating' | null (nothing to show here) */
+  /** 'page' | 'short' | 'floating' | 'waiting' | null (nothing to show here) */
   function decidePlacement() {
     if (!settings.showFloatingPill || isSiteDisabled()) return null;
     if (wantsPageControls() && findPageAnchor()) return 'page';
     if (document.fullscreenElement) return null;
-    if (wantsPageControls() && !isShortsPage()) {
+    if (settings.controlsPlacement !== 'floating' && isSwipeFeed()) {
+      // Once there, stay (hidden if need be) while one clip slides out and the next one in.
+      return ui?.placement === 'short' || findShortOnScreen() ? 'short' : null;
+    }
+    if (wantsPageControls()) {
       if (extractYouTubeId(location.href)) {
         // YouTube builds the page in stages; give the real spot a moment before falling back.
         return Date.now() - urlSince < 6000 ? 'waiting' : 'floating';
@@ -1442,6 +1594,7 @@
   /** Is this page itself something that can go in the queue (not just a home or search page)? */
   function isQueueablePage() {
     if (isYouTubeHost(location.hostname)) return Boolean(extractYouTubeId(location.href));
+    if (isReelsPage()) return Boolean(extractReel(getMediaUrl()));
     return Boolean(findPrimaryMediaElement()) || isQueueableVideoLink(location.href);
   }
 
@@ -1466,6 +1619,7 @@
   }
   const ICON_QUEUE = ['M4 6h16', 'M4 12h9', 'M4 18h7', 'M16 12.5v7l5.5-3.5z'];
   const ICON_VOLUME = ['M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z', 'M15.5 9a4 4 0 0 1 0 6', 'M18.3 6.3a8 8 0 0 1 0 11.4'];
+  const ICON_TUNE = ['M4 7h9', 'M19 7h1', 'M16 4.5v5', 'M4 17h1', 'M11 17h9', 'M8 14.5v5'];
   const ICON_SKIP = ['M6 5.5v13l9.5-6.5z', 'M18.5 5.5v13'];
 
   /** Match the page: YouTube flips between light and dark independently of the system. */
@@ -1559,6 +1713,35 @@
     }
     #nq-dot .badge { position: absolute; top: -5px; right: -5px; }
 
+    #nq-short {
+      position: relative; width: 48px; height: 56px; padding: 0; gap: 2px; flex-direction: column;
+      justify-content: flex-start; background: transparent; border-radius: 12px;
+      font-size: 12px; line-height: 16px; font-weight: 500;
+    }
+    #nq-short .icon {
+      width: 36px; height: 36px; border-radius: 50%; display: flex; flex: none; align-items: center;
+      justify-content: center;
+    }
+    .root.chip #nq-short .icon { background: var(--chip); }
+    .root.over #nq-short { color: #fff; text-shadow: 0 0 3px rgba(0, 0, 0, 0.55); }
+    .root.over #nq-short svg { filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.5)); }
+    .root #nq-short.on { background: transparent; color: inherit; }
+    .root.over #nq-short.on { color: #fff; }
+    .root #nq-short.on .icon { background: var(--accent); color: var(--on-accent); }
+    #nq-short .hint {
+      position: absolute; top: 3px; right: 8px; width: 8px; height: 8px; border-radius: 50%;
+      background: var(--accent);
+    }
+    .root.short .panel {
+      position: absolute; right: 52px; bottom: 0; width: 264px; box-sizing: border-box; padding: 10px;
+      background: var(--surface); border: 1px solid var(--line); border-radius: 18px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+    }
+    .root.short .panel.right { right: auto; left: 52px; }
+    .root.short .panel.down { bottom: auto; top: 0; }
+    .root.short .volume .row + .row { flex-wrap: wrap; }
+    .root.short .note { white-space: nowrap; }
+
     .root.header { display: flex; align-items: center; height: 100%; }
     .root.header button { position: relative; height: 40px; width: 40px; padding: 0; background: transparent; }
     .root.header .badge {
@@ -1570,6 +1753,7 @@
   let headerUi = null;
   let boostGain = 1;
   let boostPanelOpen = false;
+  let shortPanelOpen = false;
   let placementTimer = null;
 
   function makeHost(id, css) {
@@ -1619,6 +1803,7 @@
       .catch(() => null);
     if (res?.ok) {
       inQueue = true;
+      queuedCanonicalUrls.add(canonicalizeLocalUrl(media.url));
       const name = res.item?.title || 'this video';
       showThumbnailToast(`${res.deduplicated ? 'Already queued' : 'Added'}: ${name}`);
       renderControls();
@@ -1629,11 +1814,13 @@
   }
 
   function buildControls(placement) {
-    const id = placement === 'page' ? PAGE_HOST_ID : FLOATING_HOST_ID;
+    const id = { page: PAGE_HOST_ID, short: SHORT_HOST_ID }[placement] || FLOATING_HOST_ID;
     const css =
       placement === 'page'
         ? 'display:block;'
-        : 'position:fixed;right:12px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));z-index:2147483646;';
+        : placement === 'short'
+          ? 'position:fixed;width:48px;height:56px;visibility:hidden;z-index:2147483646;'
+          : 'position:fixed;right:12px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));z-index:2147483646;';
     const { host, shadow, root } = makeHost(id, css);
     root.classList.add(placement);
     if (location.hostname === 'www.youtube.com') root.classList.add('desktop');
@@ -1714,6 +1901,28 @@
         renderControls();
       });
     }
+    if (placement === 'short') {
+      refs.shortLabel = document.createElement('span');
+      refs.shortHint = document.createElement('span');
+      refs.shortHint.className = 'hint';
+      const icon = document.createElement('span');
+      icon.className = 'icon';
+      icon.append(svgIcon(ICON_TUNE, 26));
+      refs.short = makeButton('nq-short', 'Speed, volume and queue', icon, refs.shortLabel, refs.shortHint);
+      sliderRow.prepend(svgIcon(ICON_VOLUME, 20));
+      root.append(refs.short);
+      onTap(refs.short, () => {
+        shortPanelOpen = !shortPanelOpen;
+        requestPlayerInfo();
+        renderControls();
+      });
+      root.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !shortPanelOpen) return;
+        shortPanelOpen = false;
+        renderControls();
+        refs.short.focus();
+      });
+    }
     root.append(refs.panel);
 
     onTap(refs.speed, toggleTwoXSpeed);
@@ -1760,6 +1969,7 @@
   /** The page script decides whether this is really a new video, and answers with BOOST_STATE. */
   function recheckBoost() {
     boostPanelOpen = false;
+    shortPanelOpen = false;
     postToPage({ channel: CHANNEL, from: 'content', type: 'BOOST_CHECK' });
   }
 
@@ -1780,9 +1990,87 @@
     parent.insertBefore(host, before || null);
   }
 
+  /**
+   * The Like / Comment / Share column of the clip on screen, found by shape rather than by name so
+   * that it works on every site and in every language: small buttons stacked along the right edge
+   * of the video, or just outside it on wide screens. Returns the icons from the top down.
+   */
+  function findActionColumn(video) {
+    const box = video.getBoundingClientRect();
+    const right = Math.min(box.right, window.innerWidth);
+    const columns = [];
+    for (const el of document.querySelectorAll('button, [role="button"], a[href]')) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 16 || r.width > 84 || r.height < 16 || r.height > 90) continue;
+      const icon = Array.from(el.querySelectorAll('svg, img')).find((i) => i.getClientRects().length > 0);
+      const i = icon ? icon.getBoundingClientRect() : r;
+      const x = i.left + i.width / 2;
+      const y = i.top + i.height / 2;
+      if (x < right - 84 || x > right + 110) continue;
+      if (y < box.top + box.height * 0.25 || y > Math.min(box.bottom, window.innerHeight)) continue;
+      const column = columns.find((c) => Math.abs(c[0].x - x) < 14);
+      if (column) column.push({ el, x, y });
+      else columns.push([{ el, x, y }]);
+    }
+    let best = [];
+    for (const column of columns) {
+      column.sort((a, b) => b.y - a.y);
+      // From the bottom up, without the button inside a button, until there is a real gap.
+      const run = [column[0]];
+      for (const item of column.slice(1)) {
+        const gap = run.at(-1).y - item.y;
+        if (gap > 130) break;
+        if (gap > 24) run.push(item);
+      }
+      if (run.length > best.length) best = run;
+    }
+    return best.length >= 2 ? best.reverse() : null;
+  }
+
+  /** Put our button one step above that column, and hide it while a dialog covers the clip. */
+  function placeShortButton() {
+    const { host, root, refs } = ui;
+    const video = findShortOnScreen();
+    if (!video) {
+      host.style.visibility = 'hidden';
+      return;
+    }
+    const box = video.getBoundingClientRect();
+    const isResting = Math.abs(box.top + box.height / 2 - window.innerHeight / 2) < window.innerHeight * 0.12;
+    if (!isResting && host.style.top) return; // mid-swipe: stay put until the next clip settles
+
+    const column = findActionColumn(video);
+    const right = Math.min(box.right, window.innerWidth);
+    let x = right - 30;
+    let y = Math.max(box.top, 0) + box.height * 0.45;
+    let covered = false;
+    if (column) {
+      const step = Math.min(84, Math.max(58, column[1].y - column[0].y));
+      x = column[0].x;
+      y = column[0].y - step;
+      const onTop = document.elementFromPoint(column[0].x, column[0].y);
+      covered = Boolean(onTop) && onTop !== host && !column[0].el.contains(onTop) && !onTop.contains(column[0].el);
+      root.classList.toggle('chip', !/^(transparent|rgba\(.*, 0\))$/.test(getComputedStyle(column[0].el).backgroundColor));
+    }
+    const left = Math.min(window.innerWidth - 48, Math.max(0, x - 24));
+    const top = Math.max(56, y - 18);
+    host.style.left = `${Math.round(left)}px`;
+    host.style.top = `${Math.round(top)}px`;
+    host.style.visibility = covered ? 'hidden' : 'visible';
+    const over = x < right;
+    root.classList.toggle('over', over);
+    // Facebook's reel viewer is black even when the rest of the site is light.
+    const onBlack = isHostOrSubdomain(location.hostname, 'facebook.com');
+    root.classList.toggle('dark', over || onBlack || isPageDark());
+    refs.panel.classList.toggle('right', window.innerWidth - left - 48 > 290);
+    refs.panel.classList.toggle('down', top < 230);
+  }
+
   function mobileHeaderIcon() {
     return Array.from(
-      document.querySelectorAll('header.mobile-topbar-header .mobile-topbar-header-content button'),
+      document.querySelectorAll(
+        'header.mobile-topbar-header .mobile-topbar-header-content button, .ytTopBarViewModelTrailingButtons button',
+      ),
     ).find(isVisible);
   }
 
@@ -1805,8 +2093,8 @@
       headerUi = { host, shadow, root, button, badge };
     }
     if (headerUi.host.parentNode !== slot.parent) slot.parent.insertBefore(headerUi.host, slot.before);
-    // The top bar on a mobile watch page is always black, whatever the theme.
-    const onBlack = Boolean(headerUi.host.closest('[data-mode="watch"]'));
+    // On mobile the top bar is always black above a video and see-through over a Short.
+    const onBlack = Boolean(headerUi.host.closest('[data-mode="watch"], .shorts-topbar, yt-top-bar-view-model'));
     headerUi.root.classList.toggle('dark', onBlack || isPageDark());
     setText(headerUi.badge, String(remainingCount));
     headerUi.badge.hidden = remainingCount === 0;
@@ -1846,7 +2134,13 @@
     }
 
     const { refs, root } = ui;
-    root.classList.toggle('dark', isPageDark());
+    if (placement === 'short') {
+      placeShortButton();
+      refs.panel.hidden = !shortPanelOpen;
+      refs.short.setAttribute('aria-expanded', String(shortPanelOpen));
+    } else {
+      root.classList.toggle('dark', isPageDark());
+    }
     if (placement === 'floating') {
       refs.dot.hidden = !pillCollapsed;
       refs.panel.hidden = pillCollapsed;
@@ -1866,7 +2160,7 @@
     const matchGain = getMatchGain();
     const boosted = boostGain > 1;
     const percent = `${Math.round(boostGain * 100)}%`;
-    refs.boost.hidden = placement === 'floating' && !primaryMedia;
+    refs.boost.hidden = placement === 'short' || (placement === 'floating' && !primaryMedia);
     refs.boost.classList.toggle('on', boosted);
     refs.boost.setAttribute('aria-expanded', String(boostPanelOpen));
     setText(refs.boostLabel, boosted ? percent : 'Boost');
@@ -1879,24 +2173,37 @@
           ? 'This video is quiet. Boost volume'
           : 'Boost volume',
     );
-    refs.volume.hidden = !boostPanelOpen || refs.boost.hidden;
+    refs.volume.hidden = placement !== 'short' && (!boostPanelOpen || refs.boost.hidden);
     setText(refs.value, percent);
     if (Number(refs.slider.value) !== Math.round(boostGain * 100)) {
       refs.slider.value = String(Math.round(boostGain * 100));
     }
     refs.reset.hidden = !boosted;
     refs.match.hidden = matchGain <= 1 || Math.abs(matchGain - boostGain) < 0.05;
-    setText(refs.match, `Match normal (${Math.round(matchGain * 100)}%)`);
-    setText(refs.note, 'This video only');
+    setText(
+      refs.match,
+      placement === 'short' ? 'Match normal' : `Match normal (${Math.round(matchGain * 100)}%)`,
+    );
+    setText(refs.note, primaryMedia?.muted ? 'Sound is off' : 'This video only');
+    if (placement === 'short') {
+      setText(refs.shortLabel, boosted ? percent : formatRateLabel(rate));
+      refs.short.classList.toggle('on', boosted || isFast);
+      refs.shortHint.hidden = refs.boostHint.hidden;
+      setLabel(
+        refs.short,
+        `Speed, volume and queue. Speed ${formatRateLabel(rate)}, volume ${percent}`,
+      );
+    }
 
     // Quick add. Hidden when this video is already playing from the queue.
     refs.add.hidden = isPlayerTab || !isQueueablePage();
-    refs.add.disabled = inQueue;
-    setText(refs.add, inQueue ? '✓ Queued' : '+ Queue');
-    setLabel(refs.add, inQueue ? 'Already in the queue' : 'Add this video to the queue');
+    const queued = isSwipeFeed() ? queuedCanonicalUrls.has(canonicalizeLocalUrl(getMediaUrl())) : inQueue;
+    refs.add.disabled = queued;
+    setText(refs.add, queued ? '✓ Queued' : '+ Queue');
+    setLabel(refs.add, queued ? 'Already in the queue' : 'Add this video to the queue');
 
     // Up next
-    const showNext = placement === 'floating' || Boolean(nextItem);
+    const showNext = placement !== 'page' || Boolean(nextItem);
     refs.next.hidden = !showNext;
     setText(refs.nextLabel, nextItem ? 'Up next' : '');
     setText(
@@ -2153,6 +2460,33 @@
 
   document.addEventListener('fullscreenchange', () => renderControls());
 
+  // Swipe feeds: notice the next clip as soon as it plays, and line the button up once it settles.
+  let settleTimers = [];
+  function followSwipe(delays) {
+    if (!isSwipeFeed()) return;
+    settleTimers.forEach(clearTimeout);
+    settleTimers = delays.map((ms) =>
+      setTimeout(() => {
+        const best = findPrimaryMediaElement();
+        if (best && best !== primaryMedia) attachToMediaElement(best);
+        handlePossibleNavigation();
+        renderControls();
+      }, ms),
+    );
+  }
+  document.addEventListener('playing', () => followSwipe([0, 350, 1000]), true);
+  document.addEventListener('scroll', () => followSwipe([150, 600]), { capture: true, passive: true });
+  window.addEventListener('resize', () => followSwipe([100]));
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (!shortPanelOpen || e.target === ui?.host) return;
+      shortPanelOpen = false;
+      renderControls();
+    },
+    true,
+  );
+
   // YouTube mutates its page constantly, so do the layout-dependent work at most twice a second.
   let mutationTimer = null;
   const observer = new MutationObserver(() => {
@@ -2175,10 +2509,12 @@
   }
 
   function handlePossibleNavigation() {
-    if (location.href === trackedUrl) return;
+    const here = isReelsPage() ? getMediaUrl() : location.href;
+    if (here === trackedUrl) return;
     const sameVideo =
-      extractYouTubeId(trackedUrl) && extractYouTubeId(trackedUrl) === extractYouTubeId(location.href);
-    trackedUrl = location.href;
+      (extractYouTubeId(trackedUrl) && extractYouTubeId(trackedUrl) === extractYouTubeId(here)) ||
+      (extractReel(trackedUrl) && canonicalizeLocalUrl(trackedUrl) === canonicalizeLocalUrl(here));
+    trackedUrl = here;
     if (sameVideo) return; // YouTube only tidied up the address (&t=, &pp=...)
     urlSince = Date.now();
     endedFiredForUrl = '';

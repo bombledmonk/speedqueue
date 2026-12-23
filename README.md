@@ -29,12 +29,15 @@ Queue videos, music, and podcasts from **any website** (YouTube, Vimeo, SoundClo
 - **One-Tap `2×` Toggle & Faster Speed (`2.25×` → `4×`)**
   - Built into the page on YouTube (a slim row between the video and its title), or a small floating button on other sites: tap **`2×`** to toggle `1× ↔ 2×` instantly, or tap **`+`** to step through **`2.25× → 2.5× → 3× → 3.5× → 4×`**.
   - Resists sites that try to clamp speed back down and carries your speed into the next queued video.
+- **Shorts and Reels (YouTube Shorts, Instagram, Facebook)**
+  - One extra button on top of the Like / Comment / Share column opens speed, volume, and **+ Queue** for the clip on screen. It closes itself when you swipe.
+  - Queued Shorts and reels play once, then the queue moves on. Swiping through a feed never starts the queue.
 - **Volume Boost for One Quiet Video**
   - Tap **Boost** to raise the volume of the video you are watching, up to 400%, with a limiter so peaks do not distort. It applies to that video only: the next video and ads always play at normal volume.
   - On YouTube, a dot marks videos that were uploaded quieter than normal, and **Match normal** raises them by exactly the missing amount.
 - **A Queue That Follows What You Are Watching**
   - The queue continues in the tab where your video just ended, also when that tab is in the background. If something else is still playing in another tab, a video ending on the side leaves the queue alone.
-  - Feed previews, Shorts, and muted or looping clips never start the queue.
+  - Feed previews, Shorts, reels, and muted or looping clips never start the queue.
 - **Screen-Off & Background Playback + Lock-Screen Controls**
   - Prevents sites from pausing audio/video when switching tabs, switching apps, or locking your phone screen.
   - Bridges `navigator.mediaSession` (`nexttrack` / `previoustrack`) so lock-screen, notification, and Bluetooth media buttons skip through your SpeedQueue playlist.
@@ -75,7 +78,7 @@ extension/
 scripts/
 ├── generate-icons.js             # Pure-Node PNG icon generator
 ├── capture-screenshots.js        # Generates store/README screenshots via Playwright
-├── live-firefox.js               # Checks the controls on live YouTube in real Firefox, saves screenshots
+├── live-firefox.js               # Checks the controls on live YouTube, Instagram, Facebook in real Firefox
 ├── install-test-firefox.js       # Downloads the private Firefox used by the tests
 ├── build-xpi.js                  # Copies built ZIP to dist/speedqueue-firefox.xpi
 └── serve-xpi.js                  # Optional LAN/Tailscale installer server for phone testing
@@ -109,7 +112,7 @@ npm run test:e2e  # Playwright mobile-viewport E2E suite (mocked m.youtube.com f
 npm run test:all  # All deterministic tests (unit + security + Playwright E2E)
 npm run test:firefox:install  # Once: download a private Firefox for the tests
 npm run test:firefox          # Real Firefox with the real extension: multi-tab, boost, controls
-npm run test:live # Check the on-page controls on live YouTube in real Firefox
+npm run test:live # Check the on-page controls on the live sites in real Firefox
 npm run lint      # Validate manifest & code via web-ext lint
 npm run build     # Build ZIP + XPI, ensure local installer server is running, print phone URLs
 npm run serve     # Run the LAN/Tailscale installer server in the foreground (port 8787)

@@ -1,7 +1,7 @@
 /**
- * Loads the extension on live YouTube in real Firefox, checks that the built-in controls find
- * their place, and saves screenshots to test-output/. YouTube changes its layout now and then;
- * this is how to notice.
+ * Loads the extension on live YouTube, Shorts, Instagram and Facebook reels in real Firefox,
+ * checks that the built-in controls find their place, and saves screenshots to test-output/.
+ * These sites change their layout now and then; this is how to notice.
  *
  *   node scripts/live-firefox.js
  */
@@ -10,6 +10,7 @@ import { EXT_BASE, Firefox, sleep, waitFor } from '../tests/firefox/harness.js';
 
 const BAR = '#speedqueue-page-controls';
 const HEADER = '#speedqueue-header-button';
+const SHORT = '#speedqueue-short-button';
 let failed = false;
 const check = (name, ok, detail = '') => {
   if (!ok) failed = true;
@@ -73,6 +74,40 @@ for (const { name, mobile, width, height, dark } of [
     check(`${name}: top bar button on search`, (await at(HEADER))?.w > 30, JSON.stringify(await at(HEADER)));
     check(`${name}: nothing else on search`, !(await at(BAR)) && !(await at('#nextqueue-floating-pill-host')));
     await shot('search');
+
+    for (const [site, url] of [
+      ['shorts', `${origin}/shorts/`],
+      ['instagram', 'https://www.instagram.com/reels/'],
+      // (Facebook shows no reels on phones without an account)
+      ...(mobile ? [] : [['facebook', 'https://www.facebook.com/reel/2186194275652189/']]),
+    ]) {
+      await tab.goto(url, 'none').catch(() => {});
+      await sleep(8000);
+      // Our button hides behind "get the app" and login dialogs, so close them.
+      await tab.eval(() => {
+        for (const b of document.querySelectorAll('button, [role="button"]')) {
+          if (/^close$/i.test(b.getAttribute('aria-label') || '') || b.querySelector('svg[aria-label="Close"]')) b.click();
+        }
+      });
+      await sleep(2500);
+      const place = await tab.eval((s) => {
+        const host = document.querySelector(s);
+        const r = host?.getBoundingClientRect();
+        return r ? { x: r.x, y: r.y, visibility: host.style.visibility } : null;
+      }, SHORT);
+      check(`${name}: button on ${site}`, place?.visibility === 'visible', JSON.stringify(place));
+      if (place?.visibility !== 'visible') {
+        await shot(site);
+        continue;
+      }
+      await tab.clickShadow(SHORT, '#nq-short');
+      await tab.clickShadow(SHORT, '#nq-add');
+      await sleep(600);
+      const { state } = await send({ type: 'GET_STATE' });
+      const added = state.playlists[0].items.at(-1);
+      check(`${name}: queued from ${site}`, /\/reels?\/[\w-]{8,}|watch\?v=/.test(added.url) && added.title.length > 3, `${added.url} "${added.title}"`);
+      await shot(site);
+    }
   } catch (e) {
     failed = true;
     console.error(name, e);

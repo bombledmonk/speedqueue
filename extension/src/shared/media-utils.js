@@ -87,6 +87,28 @@ export function extractYouTubeId(rawUrl) {
 }
 
 /**
+ * Identify an Instagram or Facebook reel: { site, id }, or null. Both sites have several addresses
+ * for the same reel (/reel/ID, /reels/ID, /someone/reel/ID, m. and www.).
+ */
+export function extractReel(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
+      const m = u.pathname.match(/^\/(?:[\w.]+\/)?reels?\/([\w-]{8,40})(?:\/|$)/);
+      return m ? { site: 'instagram', id: m[1] } : null;
+    }
+    if (host === 'facebook.com' || host.endsWith('.facebook.com')) {
+      const m = u.pathname.match(/^\/reels?\/(\d{6,25})(?:\/|$)/);
+      return m ? { site: 'facebook', id: m[1] } : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
  * Determine whether a URL points directly to an audio or video file.
  */
 export function classifyDirectMediaUrl(rawUrl) {
@@ -108,7 +130,7 @@ export function classifyDirectMediaUrl(rawUrl) {
 export function isKnownMediaUrl(rawUrl) {
   if (!rawUrl) return false;
   if (classifyDirectMediaUrl(rawUrl)) return true;
-  if (extractYouTubeId(rawUrl)) return true;
+  if (extractYouTubeId(rawUrl) || extractReel(rawUrl)) return true;
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
@@ -139,6 +161,9 @@ export function canonicalizeUrl(rawUrl) {
       return clean.toString();
     }
 
+    const reel = extractReel(rawUrl);
+    if (reel) return `https://www.${reel.site}.com/reel/${reel.id}/`;
+
     for (const key of [...u.searchParams.keys()]) {
       if (TRACKING_PARAMS.has(key.toLowerCase())) {
         u.searchParams.delete(key);
@@ -166,6 +191,9 @@ export function normalizePlaybackUrl(rawUrl) {
       clean.searchParams.set('v', ytId);
       return clean.toString();
     }
+    const reel = extractReel(rawUrl);
+    // On phones, Instagram's /reel/ address can stop at an "open in the app" page; /reels/ plays.
+    if (reel) return `https://www.${reel.site}.com/${reel.site === 'instagram' ? 'reels' : 'reel'}/${reel.id}/`;
     for (const key of [...u.searchParams.keys()]) {
       if (TRACKING_PARAMS.has(key.toLowerCase())) {
         u.searchParams.delete(key);

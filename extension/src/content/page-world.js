@@ -57,6 +57,11 @@
   }
 
   function getYouTubePlayer() {
+    // Desktop Shorts have a player of their own; the normal one stays in the page, unused.
+    if (/^\/shorts\//.test(location.pathname)) {
+      const shorts = document.getElementById('shorts-player');
+      if (shorts) return shorts;
+    }
     return (
       document.getElementById('movie_player') ||
       document.querySelector('.html5-video-player') ||
@@ -235,7 +240,7 @@
 
   function tryDirectPlayerLoad(videoId, watchUrl) {
     const player = getYouTubePlayer();
-    if (!player || typeof player.loadVideoById !== 'function') return false;
+    if (!player || player.id === 'shorts-player' || typeof player.loadVideoById !== 'function') return false;
     try {
       captureMuteStateForTransition();
       player.loadVideoById(videoId);
@@ -503,6 +508,7 @@
   let audioCtx = null;
   const boostGraphs = new WeakMap(); // <video> -> { gain, limiter, trim }
   const watchedMedia = new WeakSet();
+  const audioAccess = new WeakMap(); // reel <video> -> promise of reloadWithAudioAccess()
   let sourceLoads = 0; // counts new sources, to notice a switch while a boost is starting up
   let boost = { el: null, key: '', gain: 1 };
   let lastBoostRequest = 0;
@@ -556,15 +562,79 @@
       if (inUrl && inPlayer && inUrl !== inPlayer) return ''; // mid-transition
       if (inUrl || inPlayer) return `yt:${inUrl || inPlayer}`;
     }
+    // The address changes on its own schedule while swiping, so go by the file alone.
+    if (isReelsPage()) return `reel:${el.currentSrc || ''}`;
     return `${location.origin}${location.pathname}${location.search}|${el.currentSrc || ''}`;
   }
 
   function findBoostTarget() {
     const ytVideo = isYouTubePage() ? getYouTubePlayer()?.querySelector('video') : null;
     if (ytVideo) return ytVideo;
+    if (isReelsPage()) return findReelOnScreen();
     const all = Array.from(document.querySelectorAll('video, audio')).filter((m) => m.currentSrc);
     const area = (m) => m.clientWidth * m.clientHeight;
     return all.sort((a, b) => a.paused - b.paused || a.muted - b.muted || area(b) - area(a))[0] || null;
+  }
+
+  // Instagram and Facebook reels: every reel in the feed is a <video> of its own.
+  function isReelsPage() {
+    return (
+      /(^|\.)(instagram|facebook)\.com$/i.test(location.hostname) &&
+      /^\/(?:[\w.]+\/)?reels?(\/|$)/.test(location.pathname)
+    );
+  }
+
+  function findReelOnScreen() {
+    const middle = window.innerHeight / 2;
+    return (
+      Array.from(document.querySelectorAll('video')).find((v) => {
+        const r = v.getBoundingClientRect();
+        return r.width >= 150 && r.top < middle && r.bottom > middle && v.currentSrc;
+      }) || null
+    );
+  }
+
+  /**
+   * Mobile Instagram plays reels straight from its file servers, and the browser mutes such
+   * streams in Web Audio unless they were requested with permission (CORS). The servers do grant
+   * it, so ask for the same file again that way and carry on from the same spot.
+   */
+  async function reloadWithAudioAccess(el) {
+    const src = el.currentSrc;
+    try {
+      const probe = await fetch(src, { headers: { range: 'bytes=0-1' }, credentials: 'omit' });
+      if (!probe.ok || el.currentSrc !== src) return false;
+    } catch {
+      return false;
+    }
+    const at = el.currentTime;
+    const wasPlaying = !el.paused;
+    const rate = el.playbackRate;
+    const load = () =>
+      new Promise((resolve) => {
+        const done = (ok) => () => {
+          clearTimeout(timer);
+          el.removeEventListener('loadedmetadata', good);
+          el.removeEventListener('error', bad);
+          resolve(ok);
+        };
+        const good = done(true);
+        const bad = done(false);
+        const timer = setTimeout(bad, 5000);
+        el.addEventListener('loadedmetadata', good);
+        el.addEventListener('error', bad);
+        el.load();
+      });
+    el.crossOrigin = 'anonymous';
+    const ok = await load();
+    if (!ok) {
+      el.removeAttribute('crossorigin');
+      await load();
+    }
+    el.currentTime = at;
+    el.playbackRate = rate;
+    if (wasPlaying && findReelOnScreen() === el) el.play().catch(() => {});
+    return ok;
   }
 
   /** Routing a protected or cross-site stream through Web Audio would silence it. Never risk it. */
@@ -685,14 +755,24 @@
       postBoostState();
       return;
     }
-    const reason = whyNotBoostable(el);
+    const request = (lastBoostRequest += 1);
+    let reason = whyNotBoostable(el);
+    if (reason === 'protected' && isReelsPage() && !el.mediaKeys && !el.srcObject && !audioAccess.has(el)) {
+      audioAccess.set(el, reloadWithAudioAccess(el));
+    }
+    if (el && audioAccess.has(el)) {
+      // Dragging the slider asks many times; all of them wait for the same reload.
+      const ok = await audioAccess.get(el);
+      if (request !== lastBoostRequest) return;
+      if (!ok) audioAccess.delete(el);
+      reason = ok ? whyNotBoostable(el) : 'protected';
+    }
     if (reason) {
       postBoostState(reason);
       return;
     }
     watchMedia(el);
     const key = getMediaKey(el);
-    const request = (lastBoostRequest += 1);
     const loadsBefore = sourceLoads;
     const graph = key ? await ensureBoostGraph(el) : null;
     if (request !== lastBoostRequest) return; // the slider moved on
@@ -752,6 +832,7 @@
     } else if (data.type === 'BOOST_SET') {
       requestBoost(data.gain);
     } else if (data.type === 'BOOST_CHECK') {
+      if (boost.el && isReelsPage() && boost.el !== findReelOnScreen()) clearBoost();
       if (boost.el) syncBoost(boost.el);
       postBoostState();
     } else if (data.type === 'GET_INFO') {
