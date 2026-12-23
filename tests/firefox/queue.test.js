@@ -10,18 +10,12 @@ import { HOME, HOSTS, SOUND_URL, serve, vid, watch } from './site.js';
 
 let fx;
 let remote; // an extension page we use to read state and to press "popup" buttons
-let opened = [];
 
 const send = (msg) => remote.eval((m) => browser.runtime.sendMessage(m), msg);
 const getState = async () => (await send({ type: 'GET_STATE' })).state;
 const letterOf = (item) => item?.url.match(/v=(\w)/)?.[1] ?? null;
 
-async function open(url, opts) {
-  const tab = await fx.newTab(null, opts);
-  opened.push(tab);
-  await tab.goto(url);
-  return tab;
-}
+const open = (url) => fx.openTab(remote, url);
 
 async function queue(...letters) {
   for (const c of letters) {
@@ -81,7 +75,6 @@ afterEach(async () => {
   for (const tab of await fx.tabs()) {
     if (!known.has(tab.context) && tab.currentUrl !== 'about:home') await tab.close().catch(() => {});
   }
-  opened = [];
   await sleep(200);
 });
 
@@ -122,7 +115,9 @@ describe('one tab', () => {
   test('wandering off to another video mid-queue comes back to the next one', async () => {
     await queue('A', 'B');
     await send({ type: 'SELECT_ITEM', index: 0 });
-    const tab = (await fx.tabs()).find((t) => t.currentUrl.includes(vid('A')));
+    const tab = await waitFor(async () => (await fx.tabs()).find((t) => t.currentUrl.includes(vid('A'))), {
+      label: 'a tab playing A',
+    });
     await plays(tab, 'A');
     await tab.eval((u) => window.app.go(u), `/watch?v=${vid('X')}`);
     await plays(tab, 'X');

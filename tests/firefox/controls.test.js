@@ -234,7 +234,7 @@ describe('autoplay blocked, as in stock Firefox for Android', () => {
         item: { url: watch(c), title: `Video ${c}` },
       });
     }
-    const t = await strict.newTab(HOME);
+    const t = await strict.openTab(ctl, HOME);
     const plays = (c) =>
       waitFor(
         () =>
@@ -247,7 +247,7 @@ describe('autoplay blocked, as in stock Firefox for Android', () => {
     await t.click('#to-A');
     await plays('A');
     // Now away in another tab, as when browsing or with the screen off
-    await strict.newTab('https://news.example.com/story?none');
+    await strict.openTab(ctl, 'https://news.example.com/story?none');
     for (const c of ['B', 'C']) {
       await sleep(1500);
       await t.eval(() => {

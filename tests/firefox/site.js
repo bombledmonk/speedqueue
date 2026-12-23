@@ -170,6 +170,7 @@ const YOUTUBE = `<!DOCTYPE html><html><head><meta charset="utf-8">
   .mobile-topbar-header-content { margin-left: auto; }
   #movie_player { height: 232px; background: #222; } video { width: 100%; height: 100%; }
   ytm-slim-video-metadata-section-renderer, ytm-video-with-context-renderer { display: block; padding: 12px; }
+  ytm-video-with-context-renderer a { display: block; width: 330px; } h3 { margin: 4px 0; }
 </style></head><body><ytm-app>
 <ytm-mobile-topbar-renderer id="header-bar"><header class="mobile-topbar-header">
 <ytm-home-logo>YouTube</ytm-home-logo><div class="mobile-topbar-header-content">Search</div>

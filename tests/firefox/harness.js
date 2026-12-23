@@ -340,6 +340,21 @@ export class Firefox {
     return tab;
   }
 
+  /**
+   * Open a tab the way a user does, through the extension page `ext`. (Creating a tab over BiDi
+   * waits for the old tab to report itself hidden, which background playback prevents.)
+   */
+  async openTab(ext, url, { active = true } = {}) {
+    const known = new Set((await this.tabs()).map((t) => t.context));
+    await ext.eval((u, a) => browser.tabs.create({ url: u, active: a }).then(() => true), url, active);
+    const tab = await waitFor(
+      async () => (await this.tabs()).find((t) => !known.has(t.context) && t.currentUrl !== 'about:blank'),
+      { label: `a tab with ${url}` },
+    );
+    await waitFor(() => tab.eval(() => document.readyState === 'complete'), { label: `${url} to load` });
+    return tab;
+  }
+
   /** Answer matching requests from the test instead of the network. */
   async route(hosts, handler) {
     await this.bidi.send('session.subscribe', { events: ['network.beforeRequestSent'] });

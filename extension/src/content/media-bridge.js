@@ -977,13 +977,13 @@
     progressInterval = window.setInterval(() => {
       const best = findPrimaryMediaElement();
       if (best && best !== primaryMedia) attachToMediaElement(best);
+      if (isPlayerTab) skipIfUnavailable();
       if (primaryMedia) {
         // Screen-off fallback: if timeupdate was throttled and media already ended, advance now!
         if (primaryMedia.ended && canAutoAdvanceHere()) {
           triggerAdvanceToQueue(true);
           return;
         }
-        if (isPlayerTab) skipIfUnavailable();
         if (isBoundTab) reportProgressNow();
         announcePlaying();
       }
@@ -1547,7 +1547,7 @@
       background: var(--surface); border: 1px solid var(--line); border-radius: 18px;
       box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
     }
-    #nq-collapse { width: 40px; padding: 0; font-size: 20px; background: transparent; }
+    .next #nq-collapse { width: 48px; padding: 0; font-size: 20px; }
     #nq-dot {
       position: relative; width: 46px; height: 46px; padding: 0; background: var(--surface);
       border: 1px solid var(--line); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
@@ -1560,7 +1560,10 @@
     #nq-dot .badge { position: absolute; top: -5px; right: -5px; }
 
     .root.header { display: flex; align-items: center; height: 100%; }
-    .root.header button { height: 40px; min-width: 44px; padding: 0 8px; gap: 4px; background: transparent; }
+    .root.header button { position: relative; height: 40px; width: 40px; padding: 0; background: transparent; }
+    .root.header .badge {
+      position: absolute; top: 2px; right: 0; font-size: 10px; min-width: 16px; height: 16px; padding: 0 4px;
+    }
   `;
 
   let ui = null; // { placement, host, shadow, root, refs }
@@ -1699,7 +1702,7 @@
       refs.dotBadge.className = 'badge';
       refs.dot = makeButton('nq-dot', 'Open SpeedQueue controls', svgIcon(ICON_QUEUE, 22), refs.dotBadge);
       refs.collapse = makeButton('nq-collapse', 'Minimize SpeedQueue controls', '−');
-      row.append(refs.collapse);
+      refs.next.append(refs.collapse);
       root.append(refs.dot);
       onTap(refs.dot, () => {
         pillCollapsed = false;
@@ -1776,6 +1779,12 @@
     parent.insertBefore(host, before || null);
   }
 
+  function mobileHeaderIcon() {
+    return Array.from(
+      document.querySelectorAll('header.mobile-topbar-header .mobile-topbar-header-content button'),
+    ).find(isVisible);
+  }
+
   function renderHeaderButton() {
     const slot =
       settings.showFloatingPill && wantsPageControls() && !isSiteDisabled() ? findHeaderSlot() : null;
@@ -1800,6 +1809,10 @@
     headerUi.root.classList.toggle('dark', onBlack || isPageDark());
     setText(headerUi.badge, String(remainingCount));
     headerUi.badge.hidden = remainingCount === 0;
+    // Small phone, signed out: YouTube's "Open App" button leaves no room next to the logo.
+    const icon = mobileHeaderIcon();
+    const crowded = icon && icon.getBoundingClientRect().left < headerUi.host.getBoundingClientRect().right - 14;
+    headerUi.root.style.visibility = crowded ? 'hidden' : '';
     setLabel(headerUi.button, remainingCount > 0 ? `Open queue, ${remainingCount} up next` : 'Open queue');
   }
 
@@ -1968,7 +1981,8 @@
       renderControls();
     } else if (data.type === 'BOOST_STATE') {
       boostGain = Number.isFinite(data.gain) ? Math.min(4, Math.max(1, data.gain)) : 1;
-      if (data.error) showThumbnailToast('Volume boost is not possible for this video');
+      if (data.error === 'no-media') showThumbnailToast('Start the video first, then boost it');
+      else if (data.error) showThumbnailToast('Volume boost is not possible for this video');
       renderControls();
     } else if (data.type === 'MEDIA_SESSION_ACTION') {
       // Only the tab the queue plays in may relay media-session next/prev actions.
