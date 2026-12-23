@@ -269,7 +269,6 @@ export class Firefox {
       // Stock behaviour: a tab opened in the background may not play until it is first looked at.
       'media.block-autoplay-until-in-foreground': true,
       'media.volume_scale': '0.0',
-      'remote.prefs.recommended': false,
       ...(mobile ? { 'general.useragent.override': ANDROID_UA } : {}),
       ...prefs,
     };
@@ -316,6 +315,8 @@ export class Firefox {
     });
     fx.bidi = new Bidi(ws);
     await fx.bidi.send('session.new', { capabilities: {} });
+    await waitFor(async () => (await fx.tabs()).length > 0, { label: 'first window' });
+    await sleep(1500);
     fx.consoleLog = [];
     await fx.bidi.send('session.subscribe', { events: ['log.entryAdded'] });
     fx.bidi.on('log.entryAdded', (p) => fx.consoleLog.push(p));
