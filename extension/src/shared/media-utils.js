@@ -134,8 +134,8 @@ export function canonicalizeUrl(rawUrl) {
       // Keep mobile or desktop YouTube watch cleanly without playlist hijack
       const clean = new URL('https://m.youtube.com/watch');
       clean.searchParams.set('v', ytId);
-      const t = u.searchParams.get('t');
-      if (t) clean.searchParams.set('t', t);
+      // A start time (&t=) is not part of the video's identity: YouTube adds it to links of
+      // half-watched videos, and keeping it made the same video look like a different one.
       return clean.toString();
     }
 
@@ -298,7 +298,11 @@ export function createQueueItem(input = {}) {
   const rawId = typeof input.id === 'string' ? input.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, MAX_ID_LENGTH) : '';
   const id = rawId.length >= 4 ? rawId : `nq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
-  const title = cleanMediaTitle(clampString(input.title, MAX_TITLE_LENGTH), url).slice(0, MAX_TITLE_LENGTH);
+  const title = (
+    clampString(input.title, MAX_TITLE_LENGTH).trim() || !extractYouTubeId(url)
+      ? cleanMediaTitle(clampString(input.title, MAX_TITLE_LENGTH), url)
+      : 'YouTube video'
+  ).slice(0, MAX_TITLE_LENGTH);
   const author = (clampString(input.author, MAX_AUTHOR_LENGTH).trim() || getDomainLabel(url)).slice(0, MAX_AUTHOR_LENGTH);
 
   return {

@@ -1,0 +1,387 @@
+/**
+ * "Does the queue continue when it should, and stay out of the way when it should not?"
+ * Real Firefox, real tabs, real media events. See site.js for the stand-in YouTube.
+ */
+
+import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EXT_BASE, Firefox, sleep, waitFor } from './harness.js';
+import { HOME, HOSTS, SOUND_URL, serve, vid, watch } from './site.js';
+
+let fx;
+let remote; // an extension page we use to read state and to press "popup" buttons
+let opened = [];
+
+const send = (msg) => remote.eval((m) => browser.runtime.sendMessage(m), msg);
+const getState = async () => (await send({ type: 'GET_STATE' })).state;
+const letterOf = (item) => item?.url.match(/v=(\w)/)?.[1] ?? null;
+
+async function open(url, opts) {
+  const tab = await fx.newTab(null, opts);
+  opened.push(tab);
+  await tab.goto(url);
+  return tab;
+}
+
+async function queue(...letters) {
+  for (const c of letters) {
+    const res = await send({ type: 'ADD_TO_QUEUE', item: { url: watch(c), title: `Video ${c}` } });
+    assert.ok(res.ok);
+  }
+}
+
+const nowPlaying = (tab) =>
+  tab.eval(() => {
+    const v = document.querySelector('video');
+    return v && !v.paused && v.currentTime > 0.1 ? `${window.app.kind}:${window.app.id[0]}` : null;
+  });
+
+/** Video is really playing in this tab, and the extension has caught up with that. */
+async function plays(tab, letter) {
+  await waitFor(async () => (await nowPlaying(tab)) === `watch:${letter}`, {
+    label: `video ${letter} to play`,
+    timeout: 15000,
+  });
+  await waitFor(
+    async () => {
+      const s = await getState();
+      if (!s.playback.isPlaying) return false;
+      const url = s.playback.detour?.url || s.playlists.flatMap((p) => p.items).find((i) => i.id === s.currentItemId)?.url;
+      return url?.includes(vid(letter));
+    },
+    { label: `the queue to notice video ${letter}`, timeout: 8000 },
+  );
+}
+
+/** Jump close to the end and let the video finish by itself. */
+const nearlyFinish = (tab, left = 1.6) =>
+  tab.eval((s) => {
+    const v = document.querySelector('video');
+    v.currentTime = v.duration - s;
+  }, left);
+
+const log = (tab) => tab.eval(() => window.app.log);
+const pause = (tab) => tab.eval(() => document.querySelector('video').pause());
+const tapLink = (tab, letter) => tab.click(`#to-${letter}`);
+const activeUrl = () =>
+  remote.eval(async () => (await browser.tabs.query({ active: true, currentWindow: true }))[0].url);
+
+before(async () => {
+  fx = await Firefox.launch();
+  await fx.route(HOSTS, serve);
+  remote = await fx.newTab(`${EXT_BASE}src/popup/popup.html`);
+});
+after(() => fx?.close());
+
+beforeEach(async () => {
+  await send({ type: 'IMPORT_STATE', data: {} });
+});
+afterEach(async () => {
+  const known = new Set([remote.context]);
+  for (const tab of await fx.tabs()) {
+    if (!known.has(tab.context) && tab.currentUrl !== 'about:home') await tab.close().catch(() => {});
+  }
+  opened = [];
+  await sleep(200);
+});
+
+describe('one tab', () => {
+  test('landing on a video that is not queued: the queue starts when it ends', async () => {
+    await queue('A', 'B');
+    const tab = await open(watch('X'));
+    await plays(tab, 'X');
+    await nearlyFinish(tab);
+    await plays(tab, 'A');
+    await nearlyFinish(tab);
+    await plays(tab, 'B');
+  });
+
+  test('landing on a queued video plays it once and nothing before it is lost', async () => {
+    await queue('A', 'B', 'C');
+    const tab = await open(watch('B'));
+    await plays(tab, 'B');
+    await nearlyFinish(tab);
+    await plays(tab, 'A');
+    await nearlyFinish(tab);
+    await plays(tab, 'C');
+    assert.deepEqual(
+      (await log(tab)).filter((e) => !e.includes(' ')),
+      ['B', 'A', 'C'],
+    );
+  });
+
+  test('tapping videos in the feed', async () => {
+    await queue('A', 'B');
+    const tab = await open(HOME);
+    await tapLink(tab, 'C');
+    await plays(tab, 'C');
+    await nearlyFinish(tab);
+    await plays(tab, 'A');
+  });
+
+  test('wandering off to another video mid-queue comes back to the next one', async () => {
+    await queue('A', 'B');
+    await send({ type: 'SELECT_ITEM', index: 0 });
+    const tab = (await fx.tabs()).find((t) => t.currentUrl.includes(vid('A')));
+    await plays(tab, 'A');
+    await tab.eval((u) => window.app.go(u), `/watch?v=${vid('X')}`);
+    await plays(tab, 'X');
+    const s = await getState();
+    assert.equal(s.playlists[0].items[0].title, 'Video A', 'X must not overwrite the queued title');
+    assert.equal(s.playback.detour.title, 'Video X');
+    await nearlyFinish(tab);
+    await plays(tab, 'B');
+  });
+
+  test("YouTube's own autoplay does not beat the queue", async () => {
+    await queue('A', 'B');
+    const tab = await open(watch('A'));
+    await tab.eval(() => {
+      window.app.autonav = true;
+    });
+    await plays(tab, 'A');
+    await nearlyFinish(tab);
+    await plays(tab, 'B');
+    assert.ok(!(await log(tab)).includes('Z'), 'the recommendation never started');
+  });
+
+  test('when the queue is finished the site carries on by itself', async () => {
+    await queue('A');
+    const tab = await open(watch('A'));
+    await tab.eval(() => {
+      window.app.autonav = true;
+    });
+    await plays(tab, 'A');
+    await nearlyFinish(tab);
+    await plays(tab, 'Z');
+  });
+
+  test('reloading the page keeps the queue going', async () => {
+    await queue('A', 'B');
+    const tab = await open(watch('A'));
+    await plays(tab, 'A');
+    await tab.goto(watch('A'));
+    await plays(tab, 'A');
+    await nearlyFinish(tab);
+    await plays(tab, 'B');
+  });
+
+  test('jumping straight to the end still continues', async () => {
+    await queue('A', 'B');
+    const tab = await open(watch('A'));
+    await plays(tab, 'A');
+    await nearlyFinish(tab, 0.05);
+    await plays(tab, 'B');
+  });
+
+  test('removed videos are skipped', async () => {
+    await queue('A', 'B', 'C');
+    const tab = await open(watch('A'));
+    await tab.eval(() => window.app.unavailable.push('B'));
+    await plays(tab, 'A');
+    await nearlyFinish(tab);
+    await plays(tab, 'C');
+  });
+
+  test('an ad ending is not the video ending', async () => {
+    await queue('A', 'B');
+    const tab = await open(watch('A'));
+    await plays(tab, 'A');
+    await tab.eval(() => document.getElementById('movie_player').classList.add('ad-showing'));
+    await nearlyFinish(tab, 0.5);
+    await sleep(2500);
+    assert.equal(letterOf({ url: await tab.url() }), 'A');
+  });
+});
+
+describe('listening in one tab, browsing in another', () => {
+  test('the queue continues in the background tab and leaves the other one alone', async () => {
+    await queue('A', 'B', 'C');
+    const player = await open(watch('A'));
+    await plays(player, 'A');
+    const browsing = await open(HOME); // feed previews play and end here all the time
+    await sleep(1500);
+    await nearlyFinish(player);
+    await plays(player, 'B');
+    await nearlyFinish(player);
+    await plays(player, 'C');
+    assert.equal(await browsing.url(), HOME);
+    assert.equal(await activeUrl(), HOME, 'the tab in front stays in front');
+  });
+
+  test('a video opened on the side ends without touching the queue', async () => {
+    await queue('A', 'B');
+    const player = await open(watch('A'));
+    await plays(player, 'A');
+    const side = await open(watch('X'));
+    await waitFor(async () => (await nowPlaying(side)) === 'watch:X', { label: 'side video' });
+    await nearlyFinish(side);
+    await waitFor(async () => (await log(side)).includes('X ended'), { label: 'side video to end' });
+    await sleep(2000);
+    assert.equal(letterOf({ url: await side.url() }), 'X');
+    await plays(player, 'A');
+    await nearlyFinish(player);
+    await plays(player, 'B');
+  });
+
+  test('after pausing the first tab, the queue follows to the tab being watched', async () => {
+    await queue('A', 'B');
+    const first = await open(watch('A'));
+    await plays(first, 'A');
+    await pause(first);
+    const second = await open(watch('X'));
+    await plays(second, 'X');
+    await nearlyFinish(second);
+    await plays(second, 'B');
+    assert.equal(letterOf({ url: await first.url() }), 'A');
+    assert.equal(await nowPlaying(first), null);
+  });
+
+  test('both playing, then the first is paused: the queue still follows', async () => {
+    await queue('A', 'B');
+    const first = await open(watch('A'));
+    await plays(first, 'A');
+    const second = await open(watch('X'));
+    await waitFor(async () => (await nowPlaying(second)) === 'watch:X', { label: 'second video' });
+    await pause(first);
+    await plays(second, 'X');
+    await nearlyFinish(second);
+    await plays(second, 'B');
+  });
+
+  test('closing the player tab: the next video watched anywhere picks the queue up', async () => {
+    await queue('A', 'B');
+    const first = await open(watch('A'));
+    await plays(first, 'A');
+    await first.close();
+    await sleep(300);
+    const second = await open(watch('X'));
+    await plays(second, 'X');
+    await nearlyFinish(second);
+    await plays(second, 'B');
+  });
+
+  test('taking the player tab to an unrelated site lets go of it', async () => {
+    await queue('A', 'B');
+    const tab = await open(watch('A'));
+    await plays(tab, 'A');
+    await tab.goto('https://news.example.com/story?none');
+    await waitFor(async () => (await getState()).playerTabId === null, { label: 'tab to be released' });
+    await send({ type: 'NEXT_TRACK', auto: false });
+    await waitFor(async () => (await fx.tabs()).some((t) => t.currentUrl.includes(vid('B'))), {
+      label: 'B in a tab of its own',
+    });
+    assert.match(await tab.url(), /news\.example/);
+  });
+});
+
+describe('things that must never start the queue', () => {
+  const quiet = async (tab, ms = 5000) => {
+    const before = await tab.url();
+    await sleep(ms);
+    assert.equal(await tab.url(), before);
+    assert.equal((await getState()).currentItemId, null);
+  };
+
+  test('feed previews', async () => {
+    await queue('A');
+    const tab = await open(HOME);
+    await quiet(tab);
+    assert.ok((await log(tab)).includes('preview:P ended'), 'a preview really did finish');
+  });
+
+  test('Shorts', async () => {
+    await queue('A');
+    const tab = await open(HOME);
+    await tab.eval(() => {
+      window.app.shortsNoLoop = true;
+      window.app.go('/shorts/SSSSSSSSSSS');
+    });
+    await quiet(tab);
+    assert.ok((await log(tab)).includes('shorts:S ended'));
+  });
+
+  test('muted, looping and short clips on other sites', async () => {
+    await queue('A');
+    for (const q of ['muted&seconds=31', 'loop&seconds=31', 'seconds=4']) {
+      const tab = await open(`https://news.example.com/story?${q}`);
+      await waitFor(async () => (await log(tab)).includes('played'), { label: 'clip to play' });
+      await nearlyFinish(tab, 1);
+      await quiet(tab, 2500);
+      await tab.close();
+    }
+  });
+});
+
+describe('modes', () => {
+  test('a real video on another site continues into the queue', async () => {
+    await queue('A');
+    const tab = await open('https://news.example.com/story');
+    await waitFor(async () => (await log(tab)).includes('played'), { label: 'video to play' });
+    await sleep(800);
+    await nearlyFinish(tab);
+    await waitFor(async () => (await tab.url()).includes(vid('A')), { label: 'the queue to start' });
+    await plays(tab, 'A');
+  });
+
+  test('stop after this video', async () => {
+    await queue('A', 'B');
+    const tab = await open(watch('A'));
+    await tab.eval(() => {
+      window.app.autonav = true;
+    });
+    await plays(tab, 'A');
+    await send({ type: 'SET_SLEEP_TIMER', mode: 'end_of_track' });
+    await nearlyFinish(tab);
+    await sleep(4000);
+    assert.equal(await nowPlaying(tab), null);
+    assert.equal(letterOf({ url: await tab.url() }), 'A', "not even YouTube's own autoplay");
+    assert.equal((await getState()).sleepTimer.mode, 'off');
+  });
+
+  test('repeat one', async () => {
+    await queue('A', 'B');
+    const tab = await open(watch('A'));
+    await plays(tab, 'A');
+    await send({ type: 'CYCLE_REPEAT' });
+    await send({ type: 'CYCLE_REPEAT' });
+    await nearlyFinish(tab);
+    await waitFor(
+      () => tab.eval(() => { const v = document.querySelector('video'); return !v.paused && v.currentTime > 0.2 && v.currentTime < 10; }),
+      { label: 'A to start over' },
+    );
+    assert.equal(letterOf({ url: await tab.url() }), 'A');
+  });
+
+  test('auto-play off means off', async () => {
+    await queue('A', 'B');
+    await send({ type: 'UPDATE_SETTINGS', patch: { autoAdvance: false } });
+    const tab = await open(watch('A'));
+    await plays(tab, 'A');
+    await nearlyFinish(tab);
+    await sleep(3500);
+    assert.equal(letterOf({ url: await tab.url() }), 'A');
+  });
+
+  test('a podcast file plays in the queue page itself, then hands over to a video', async () => {
+    await send({ type: 'ADD_TO_QUEUE', item: { url: SOUND_URL, title: 'Episode' } });
+    await queue('A');
+    const page = await open(`${EXT_BASE}src/player/player.html`);
+    const before = (await fx.tabs()).length;
+    await waitFor(() => page.eval(() => document.querySelectorAll('.queue-item').length === 2), { label: 'list' });
+    await page.click('.queue-item .queue-main');
+    const audio = () =>
+      page.eval(() => {
+        const a = document.getElementById('native-audio');
+        return { playing: !a.paused && a.currentTime > 0.1, duration: a.duration };
+      });
+    await waitFor(async () => (await audio()).playing, { label: 'episode to play' });
+    assert.equal((await fx.tabs()).length, before, 'no second copy of the player');
+    await page.eval(() => {
+      const a = document.getElementById('native-audio');
+      a.currentTime = a.duration - 1;
+    });
+    await waitFor(async () => (await page.url()).includes(vid('A')), { label: 'hand-over', timeout: 15000 });
+    await plays(page, 'A');
+  });
+});

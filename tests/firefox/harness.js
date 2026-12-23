@@ -362,7 +362,9 @@ export class Firefox {
               value: { type: 'string', value: out.type || 'text/html; charset=utf-8' },
             },
           ],
-          body: { type: 'string', value: out.body || '' },
+          body: out.base64
+            ? { type: 'base64', value: out.base64 }
+            : { type: 'string', value: out.body || '' },
         })
         .catch(() => {});
     });

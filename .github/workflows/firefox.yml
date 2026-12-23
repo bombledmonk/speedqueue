@@ -21,15 +21,21 @@ jobs:
       - run: npm ci
       - name: Install Firefox and a virtual sound card
         run: |
-          npx --yes @puppeteer/browsers install firefox@stable --path ~/.cache/speedqueue-test
+          npm run test:firefox:install
           sudo apt-get update -qq
           sudo apt-get install -y -qq pulseaudio
           pulseaudio --start --exit-idle-time=-1
           pactl load-module module-null-sink sink_name=virtual
           pactl set-default-sink virtual
-      - name: Probe live YouTube layout
+      - run: npm test
+      - name: Firefox tests
+        timeout-minutes: 12
+        run: npm run test:firefox
+      - name: Look at live YouTube
+        if: always()
+        continue-on-error: true
         timeout-minutes: 4
-        run: node scripts/probe.mjs
+        run: node scripts/live-firefox.js
       - uses: actions/upload-artifact@v4
         if: always()
         with:

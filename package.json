@@ -12,6 +12,8 @@
   "scripts": {
     "test": "node --test tests/media-utils.test.js tests/queue-store.test.js tests/background-security.test.js",
     "test:e2e": "node --test tests/e2e.test.js",
+    "test:firefox": "node --test --test-concurrency=1 tests/firefox/queue.test.js tests/firefox/controls.test.js",
+    "test:firefox:install": "node scripts/install-test-firefox.js",
     "test:all": "node --test tests/*.test.js",
     "test:live": "node scripts/live-test.js",
     "lint": "web-ext lint --source-dir=extension",

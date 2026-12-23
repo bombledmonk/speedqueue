@@ -71,13 +71,13 @@
         <!-- Now Playing Mini-Player -->
         <div id="now-playing-card" class="card now-playing">
           <div id="np-empty" class="np-empty">
-            Nothing queued yet. Tap <strong>+</strong> on a video thumbnail, use <strong>+ Page</strong> on a media page, or paste a URL above.
+            Nothing queued yet. Tap <strong>+</strong> on a video thumbnail, use <strong>+ Queue</strong> under a video, or paste a URL above.
           </div>
           <div id="np-active" class="hidden">
             <div class="np-row">
               <img id="np-thumb" class="thumb thumb-lg" alt="" />
               <div class="meta-col">
-                <div class="eyebrow accent">NOW PLAYING</div>
+                <div id="np-eyebrow" class="eyebrow accent">NOW PLAYING</div>
                 <div id="np-title" class="item-title"></div>
                 <div id="np-author" class="item-sub"></div>
               </div>
@@ -125,7 +125,7 @@
         </div>
         <ul id="queue-list" class="queue-list"></ul>
         <div id="queue-empty" class="empty-state hidden">
-          Your queue is empty. Paste a link above, tap <strong>+ Page</strong> in the floating bar, or tap <strong>+</strong> on video thumbnails anywhere on the web.
+          Your queue is empty. Paste a link above, tap <strong>+ Queue</strong> under a video, or tap <strong>+</strong> on video thumbnails.
         </div>
       </section>
 
@@ -198,10 +198,17 @@
           </label>
           <label class="toggle-row">
             <div>
-              <div class="toggle-title">Floating Speed &amp; Queue Pill</div>
-              <div class="toggle-sub">Show one-tap 2×/+ speed, + Page and Queue controls on pages with media</div>
+              <div class="toggle-title">On-Page Controls</div>
+              <div class="toggle-sub">Speed, volume boost, add to queue, and Up Next on pages with media</div>
             </div>
             <input type="checkbox" id="set-floating-pill" />
+          </label>
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Build Controls Into YouTube</div>
+              <div class="toggle-sub">Show them under the video and in the top bar. Off: a small floating button instead</div>
+            </div>
+            <input type="checkbox" id="set-page-controls" />
           </label>
 
           <div class="settings-group-label">Queue Behavior</div>

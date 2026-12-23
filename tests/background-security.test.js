@@ -22,6 +22,7 @@ let onRemovedHandler = null;
 let storageSetCount = 0;
 const tabsById = new Map();
 let nextTabId = 100;
+let playingTabId = null; // tab whose <video> is running right now
 
 globalThis.browser = {
   runtime: {
@@ -66,6 +67,7 @@ globalThis.browser = {
     },
     sendMessage: async (id, msg) => {
       sentTabMessages.push({ id, msg });
+      if (msg.type === 'NEXTQUEUE_PING') return { ok: true, playing: id === playingTabId };
       return { ok: true };
     },
     create: async ({ url, active }) => {
@@ -136,6 +138,7 @@ async function resetState() {
   runtimeMessages.length = 0;
   tabsById.clear();
   nextTabId = 100;
+  playingTabId = null;
   // Fresh empty state via extension page import
   await send({ type: 'CLEAR_QUEUE' }, popupSender);
   await send({ type: 'CLEAR_HISTORY' }, popupSender);
@@ -240,6 +243,7 @@ test('content scripts cannot hijack an active playerTabId or send PREV_TRACK', a
   assert.equal(sel.ok, true);
   const stateAfterSelect = storageData.speedqueue_state_v1;
   assert.equal(stateAfterSelect.playerTabId, 100);
+  playingTabId = 100;
 
   // Malicious content script on tab 5 tries to adopt itself via NEXT_TRACK
   const hijack = await send(

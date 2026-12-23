@@ -45,7 +45,7 @@
         <div id="web-stage" class="web-stage">
           <img id="stage-thumb" class="stage-thumb" alt="" />
           <div class="stage-info">
-            <div class="eyebrow">NOW PLAYING</div>
+            <div id="stage-eyebrow" class="eyebrow">NOW PLAYING</div>
             <div id="stage-title" class="stage-title">Nothing Playing</div>
             <div id="stage-author" class="stage-author">Add any video, audio, or podcast URL below</div>
           </div>
@@ -103,7 +103,7 @@
 
         <ul id="queue-list" class="queue-list"></ul>
         <div id="queue-empty" class="empty hidden">
-          Your queue is empty. Paste a link above, tap <strong>+ Page</strong> in the floating bar, or tap <strong>+</strong> on video thumbnails anywhere on the web.
+          Your queue is empty. Paste a link above, tap <strong>+ Queue</strong> under a video, or tap <strong>+</strong> on video thumbnails.
         </div>
           </section>
         </div>
@@ -183,10 +183,17 @@
             </label>
             <label class="toggle-row">
               <div>
-                <div class="toggle-title">Floating Speed &amp; Queue Pill</div>
-                <div class="toggle-sub">Show one-tap 2×/+ speed, + Page and Queue controls on pages with media</div>
+                <div class="toggle-title">On-Page Controls</div>
+                <div class="toggle-sub">Speed, volume boost, add to queue, and Up Next on pages with media</div>
               </div>
               <input type="checkbox" id="set-floating-pill" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="toggle-title">Build Controls Into YouTube</div>
+                <div class="toggle-sub">Show them under the video and in the top bar. Off: a small floating button instead</div>
+              </div>
+              <input type="checkbox" id="set-page-controls" />
             </label>
 
             <div class="settings-group-label">Queue Behavior</div>

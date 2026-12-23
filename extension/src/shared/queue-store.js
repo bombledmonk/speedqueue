@@ -4,7 +4,7 @@
  * and seamlessly persisted to browser.storage.local in MV3.
  */
 
-import { canonicalizeUrl, createQueueItem } from './media-utils.js';
+import { canonicalizeUrl, createQueueItem, extractYouTubeId } from './media-utils.js';
 
 export const STATE_VERSION = 1;
 export const DEFAULT_PLAYLIST_ID = 'up_next';
@@ -17,6 +17,7 @@ export const MAX_ITEMS_PER_PLAYLIST = 500;
 const MAX_NAME_LENGTH = 60;
 const MAX_PLAYLIST_ID_LENGTH = 64;
 const MAX_DISABLED_DOMAINS = 200;
+export const CONTROLS_PLACEMENTS = Object.freeze(['page', 'floating']);
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
 
 const BOOLEAN_SETTINGS = Object.freeze([
@@ -42,6 +43,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   preferNativePlayerForDirectMedia: true,
   resumePosition: true,
   hijackGuard: true,
+  // 'page': built into the site's own layout where we know how; 'floating': always a floating bar
+  controlsPlacement: 'page',
   disabledDomains: [],
 });
 
@@ -61,12 +64,20 @@ export function createInitialState() {
     currentItemId: null,
     repeatMode: 'off', // 'off' | 'all' | 'one'
     shuffle: false,
+    shuffleSeed: 1,
+    shufflePlayed: [], // item ids already played in this shuffle round
+    forcedNext: [], // item ids the user explicitly asked to play next (beats shuffle)
+    // The tab that most recently played the user's media. The queue plays here.
     playerTabId: null,
+    // Set when we navigate a tab to an item, cleared once it is really playing.
+    autoplayIntent: null, // { itemId, at }
     playback: {
       isPlaying: false,
       currentTime: 0,
       duration: 0,
       updatedAt: 0,
+      // Set while the player tab is showing something that is not in the queue
+      detour: null, // { url, title, author, thumbnail }
     },
     sleepTimer: {
       mode: 'off', // 'off' | 'end_of_track' | 'duration'
@@ -103,6 +114,10 @@ function sanitizeSettings(baseSettings, patch) {
     next.playbackRate = Math.round(Math.min(4, Math.max(0.5, Number(base.playbackRate))) * 100) / 100;
   }
 
+  if (CONTROLS_PLACEMENTS.includes(base.controlsPlacement)) {
+    next.controlsPlacement = base.controlsPlacement;
+  }
+
   if (!patch || typeof patch !== 'object') return next;
   for (const key of BOOLEAN_SETTINGS) {
     if (typeof patch[key] === 'boolean') next[key] = patch[key];
@@ -112,6 +127,9 @@ function sanitizeSettings(baseSettings, patch) {
     if (Number.isFinite(rate)) {
       next.playbackRate = Math.round(Math.min(4, Math.max(0.5, rate)) * 100) / 100;
     }
+  }
+  if (CONTROLS_PLACEMENTS.includes(patch.controlsPlacement)) {
+    next.controlsPlacement = patch.controlsPlacement;
   }
   if (Array.isArray(patch.disabledDomains)) {
     next.disabledDomains = sanitizeDomainList(patch.disabledDomains);
@@ -123,6 +141,20 @@ function toNonNegativeNumber(value, fallback = 0, max = Number.MAX_SAFE_INTEGER)
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return fallback;
   return Math.min(max, n);
+}
+
+function sanitizeIdList(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((id) => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(id))
+    .slice(0, MAX_ITEMS_PER_PLAYLIST);
+}
+
+function sanitizeDetour(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const item = createQueueItem({ ...raw, id: undefined });
+  if (!item) return null;
+  return { url: item.url, title: item.title, author: item.author, thumbnail: item.thumbnail };
 }
 
 function sanitizePlaylistId(rawId, seenIds) {
@@ -160,6 +192,8 @@ export function hydrateState(raw) {
       id,
       name,
       createdAt: toNonNegativeNumber(rawPl.createdAt, Date.now(), 8.64e15) || Date.now(),
+      // Where we left off in this playlist while another one is active
+      cursorId: items.some((it) => it.id === rawPl.cursorId) ? rawPl.cursorId : null,
       items,
     });
   }
@@ -208,12 +242,23 @@ export function hydrateState(raw) {
     currentItemId,
     repeatMode: ['off', 'all', 'one'].includes(raw.repeatMode) ? raw.repeatMode : 'off',
     shuffle: Boolean(raw.shuffle),
+    shuffleSeed: Math.floor(toNonNegativeNumber(raw.shuffleSeed, 1, 0xffffffff)) || 1,
+    shufflePlayed: sanitizeIdList(raw.shufflePlayed),
+    forcedNext: sanitizeIdList(raw.forcedNext),
     playerTabId,
+    autoplayIntent:
+      raw.autoplayIntent && typeof raw.autoplayIntent.itemId === 'string'
+        ? {
+            itemId: raw.autoplayIntent.itemId.slice(0, 80),
+            at: toNonNegativeNumber(raw.autoplayIntent.at, 0, 8.64e15),
+          }
+        : null,
     playback: {
       isPlaying: Boolean(raw.playback?.isPlaying),
       currentTime: toNonNegativeNumber(raw.playback?.currentTime, 0, 24 * 60 * 60),
       duration: toNonNegativeNumber(raw.playback?.duration, 0, 24 * 60 * 60),
       updatedAt: toNonNegativeNumber(raw.playback?.updatedAt, 0, 8.64e15),
+      detour: sanitizeDetour(raw.playback?.detour),
     },
     sleepTimer: {
       mode: ['off', 'end_of_track', 'duration'].includes(raw.sleepTimer?.mode)
@@ -236,10 +281,29 @@ export function getCurrentItem(state) {
   return pl.items[state.currentIndex];
 }
 
+/**
+ * Is rawUrl showing the same media as this item? YouTube compares by video ID; everything
+ * else by origin + path (query tokens and redirects may differ).
+ */
+export function urlMatchesItem(item, rawUrl) {
+  if (!item || typeof rawUrl !== 'string' || !rawUrl) return false;
+  const itemYt = extractYouTubeId(item.url);
+  const urlYt = extractYouTubeId(rawUrl);
+  if (itemYt || urlYt) return Boolean(itemYt && urlYt && itemYt === urlYt);
+  try {
+    const a = new URL(item.url);
+    const b = new URL(rawUrl);
+    return a.origin === b.origin && a.pathname === b.pathname;
+  } catch {
+    return canonicalizeUrl(rawUrl) === item.canonicalUrl;
+  }
+}
+
 export function getRemainingCount(state) {
   const pl = getActivePlaylist(state);
   if (!pl || pl.items.length === 0) return 0;
   // Number of items still upcoming (excludes the currently playing item).
+  if (state.shuffle) return getShuffleCandidates(state, pl).length;
   if (state.currentIndex < 0) return pl.items.length;
   return Math.max(0, pl.items.length - state.currentIndex - 1);
 }
@@ -353,6 +417,7 @@ export function playNext(state, rawItem) {
   const insertIndex = state.currentIndex >= 0 ? state.currentIndex + 1 : 0;
   pl.items.splice(insertIndex, 0, entry);
   syncCurrentPointers(state, currentId);
+  state.forcedNext = [entry.id, ...state.forcedNext.filter((id) => id !== entry.id)].slice(0, 50);
 
   return { item: entry, index: insertIndex, alreadyCurrent: false };
 }
@@ -383,16 +448,32 @@ export function playNow(state, rawItem) {
     pl.items.splice(targetIdx, 0, item);
   }
 
-  state.currentIndex = targetIdx;
-  state.currentItemId = pl.items[targetIdx].id;
+  startItem(state, targetIdx);
+  return { item: pl.items[targetIdx], index: targetIdx };
+}
+
+/**
+ * Point the queue at an item and mark it as playing. Every way of starting an item ends here.
+ */
+function startItem(state, index, { fromStart = false } = {}) {
+  const pl = getActivePlaylist(state);
+  const item = pl.items[index];
+  if (fromStart) item.resumeTime = 0;
+  state.currentIndex = index;
+  state.currentItemId = item.id;
   state.playback = {
     isPlaying: true,
-    currentTime: pl.items[targetIdx].resumeTime || 0,
-    duration: pl.items[targetIdx].duration || 0,
+    currentTime: state.settings.resumePosition ? item.resumeTime || 0 : 0,
+    duration: item.duration || 0,
     updatedAt: Date.now(),
+    detour: null,
   };
-  recordHistory(state, pl.items[targetIdx]);
-  return { item: pl.items[targetIdx], index: targetIdx };
+  state.forcedNext = state.forcedNext.filter((id) => id !== item.id);
+  if (state.shuffle && !state.shufflePlayed.includes(item.id)) {
+    state.shufflePlayed = [...state.shufflePlayed, item.id].slice(-MAX_ITEMS_PER_PLAYLIST);
+  }
+  recordHistory(state, item);
+  return item;
 }
 
 /**
@@ -408,16 +489,7 @@ export function selectItem(state, { id = null, index = null } = {}) {
   }
   if (targetIdx === -1) return null;
 
-  state.currentIndex = targetIdx;
-  state.currentItemId = pl.items[targetIdx].id;
-  state.playback = {
-    isPlaying: true,
-    currentTime: pl.items[targetIdx].resumeTime || 0,
-    duration: pl.items[targetIdx].duration || 0,
-    updatedAt: Date.now(),
-  };
-  recordHistory(state, pl.items[targetIdx]);
-  return pl.items[targetIdx];
+  return startItem(state, targetIdx);
 }
 
 /**
@@ -437,21 +509,23 @@ export function removeItem(state, itemId, { playlistId = null } = {}) {
   if (pl.id === state.activePlaylistId) {
     if (idx === state.currentIndex) {
       removedWasCurrent = true;
-      if (pl.items.length === 0) {
-        state.currentIndex = -1;
-        state.currentItemId = null;
-        state.playback.isPlaying = false;
-      } else {
-        state.currentIndex = Math.min(idx, pl.items.length - 1);
-        state.currentItemId = pl.items[state.currentIndex].id;
-      }
+      // Step back to the previous item, NOT onto the following one: that one has not played
+      // yet, and treating it as "current" would make the queue skip it.
+      state.currentIndex = idx - 1;
+      state.currentItemId = idx > 0 ? pl.items[idx - 1].id : null;
+      if (pl.items.length === 0) state.playback.isPlaying = false;
     } else if (idx < state.currentIndex) {
       state.currentIndex -= 1;
       syncCurrentPointers(state, state.currentItemId);
     }
   }
 
-  return { removed, removedWasCurrent };
+  return {
+    removed,
+    removedWasCurrent,
+    // Where the item after the removed one now sits (null if it was last)
+    followingIndex: idx < pl.items.length ? idx : null,
+  };
 }
 
 /**
@@ -475,119 +549,159 @@ export function moveItem(state, fromIndex, toIndex) {
   return true;
 }
 
+// Small stable hash: gives shuffle a fixed random order per round, so what "Up Next" shows is
+// always what actually plays, and nothing repeats until the round is over.
+function shuffleRank(seed, id) {
+  let h = (2166136261 ^ seed) >>> 0;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  h ^= h >>> 15;
+  h = Math.imul(h, 2246822507) >>> 0;
+  return (h ^ (h >>> 13)) >>> 0;
+}
+
+function getShuffleCandidates(state, pl) {
+  const played = new Set(state.shufflePlayed);
+  if (state.currentItemId) played.add(state.currentItemId);
+  return pl.items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => !played.has(item.id))
+    .sort((a, b) => shuffleRank(state.shuffleSeed, a.item.id) - shuffleRank(state.shuffleSeed, b.item.id));
+}
+
+/**
+ * The one place that decides what plays next. Never mutates state.
+ *
+ * pageUrl is what the asking tab is actually showing. If that is not the queue's current item
+ * (the user wandered off to another video), the queue simply continues from where it was.
+ *
+ * Returns { index, wrapped?, repeatedOne?, newRound? } or { stop: true } or null.
+ */
+function pickNext(state, { auto = false, pageUrl = '' } = {}) {
+  const pl = getActivePlaylist(state);
+  if (!pl || pl.items.length === 0) return null;
+  if (auto && state.sleepTimer?.mode === 'end_of_track') return { stop: true };
+
+  const items = pl.items;
+  const current = getCurrentItem(state);
+  const onPage = (item) => Boolean(pageUrl) && urlMatchesItem(item, pageUrl);
+  const isDetour = Boolean(pageUrl) && Boolean(current) && !onPage(current);
+
+  if (auto && state.repeatMode === 'one' && current && !isDetour) {
+    return { index: state.currentIndex, repeatedOne: true };
+  }
+
+  if (state.shuffle && items.length > 1) {
+    for (const id of state.forcedNext) {
+      const index = items.findIndex((it) => it.id === id);
+      if (index !== -1 && id !== state.currentItemId && !onPage(items[index])) return { index };
+    }
+    const next = getShuffleCandidates(state, pl).find(({ item }) => !onPage(item));
+    if (next) return { index: next.index };
+    if (state.repeatMode !== 'all') return null;
+    const again = items
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => item.id !== state.currentItemId && !onPage(item))
+      .sort(
+        (a, b) =>
+          shuffleRank(state.shuffleSeed + 1, a.item.id) - shuffleRank(state.shuffleSeed + 1, b.item.id),
+      )[0];
+    return again ? { index: again.index, wrapped: true, newRound: true } : null;
+  }
+
+  let base = state.currentIndex;
+  if (pl.id !== DEFAULT_PLAYLIST_ID && isDetour) {
+    // Named playlists keep their order, so watching one of their videos continues from there.
+    const at = items.findIndex(onPage);
+    if (at !== -1) base = at;
+  }
+  let index = base + 1;
+  while (index < items.length && onPage(items[index])) index += 1;
+  if (index < items.length) return { index };
+  if (state.repeatMode === 'all') {
+    const first = items.length > 1 && onPage(items[0]) ? 1 : 0;
+    return { index: first, wrapped: true };
+  }
+  return null;
+}
+
+/**
+ * The user is watching rawUrl in the player tab without having started it from the queue
+ * (tapped it in a feed, opened a link...). If it is queued, make it the current item.
+ *
+ * In the main Queue an item that is still waiting jumps to the front, so nothing before it gets
+ * skipped and it does not play a second time later. Named playlists keep their order.
+ */
+export function alignToWatching(state, rawUrl) {
+  const pl = getActivePlaylist(state);
+  if (!pl || !rawUrl) return false;
+  const index = pl.items.findIndex((it) => urlMatchesItem(it, rawUrl));
+  if (index === -1) return false;
+  if (index === state.currentIndex) {
+    state.playback.detour = null;
+    return false;
+  }
+
+  let target = index;
+  if (pl.id === DEFAULT_PLAYLIST_ID && !state.shuffle) {
+    if (index < state.currentIndex) return false; // re-watching something already played
+    const [item] = pl.items.splice(index, 1);
+    target = state.currentIndex + 1;
+    pl.items.splice(target, 0, item);
+  }
+  const { isPlaying } = state.playback;
+  startItem(state, target);
+  state.playback.isPlaying = isPlaying;
+  return true;
+}
+
 /**
  * Advance to the next item in the queue.
  * Respects repeatMode ('off' | 'all' | 'one'), shuffle, autoRemovePlayed, and end_of_track sleep timer.
  */
-export function advanceNext(state, { auto = false, randomFn = Math.random } = {}) {
+export function advanceNext(state, { auto = false, pageUrl = '' } = {}) {
+  const none = { item: null, stoppedBySleepTimer: false, wrapped: false };
   const pl = getActivePlaylist(state);
-  if (!pl || pl.items.length === 0) {
-    state.currentIndex = -1;
-    state.currentItemId = null;
-    state.playback.isPlaying = false;
-    return { item: null, stoppedBySleepTimer: false, wrapped: false };
-  }
+  const picked = pickNext(state, { auto, pageUrl });
 
-  // Sleep timer: stop at end of current track
-  if (auto && state.sleepTimer.mode === 'end_of_track') {
+  if (picked?.stop) {
     state.sleepTimer = { mode: 'off', endsAt: 0 };
     state.playback.isPlaying = false;
-    return { item: null, stoppedBySleepTimer: true, wrapped: false };
+    return { ...none, stoppedBySleepTimer: true };
+  }
+  if (picked?.repeatedOne) {
+    const item = startItem(state, picked.index, { fromStart: true });
+    return { ...none, item, repeatedOne: true };
   }
 
-  // Repeat One on natural track end
-  if (auto && state.repeatMode === 'one' && state.currentIndex >= 0 && pl.items[state.currentIndex]) {
-    const same = pl.items[state.currentIndex];
-    same.resumeTime = 0;
-    state.playback = {
-      isPlaying: true,
-      currentTime: 0,
-      duration: same.duration || 0,
-      updatedAt: Date.now(),
-    };
-    return { item: same, stoppedBySleepTimer: false, wrapped: false, repeatedOne: true };
+  const finished = getCurrentItem(state);
+  const nextItem = picked ? pl.items[picked.index] : null;
+
+  // Only drop the finished item if it is really what just finished (not some other video).
+  if (
+    auto &&
+    state.settings.autoRemovePlayed &&
+    finished &&
+    finished !== nextItem &&
+    (!pageUrl || urlMatchesItem(finished, pageUrl))
+  ) {
+    pl.items.splice(state.currentIndex, 1);
+    state.currentIndex -= 1;
+    state.currentItemId = state.currentIndex >= 0 ? pl.items[state.currentIndex].id : null;
   }
 
-  const prevIndex = state.currentIndex;
-
-  // Auto-remove played item when finishing naturally
-  if (auto && state.settings.autoRemovePlayed && prevIndex >= 0 && prevIndex < pl.items.length) {
-    pl.items.splice(prevIndex, 1);
-    if (pl.items.length === 0) {
-      state.currentIndex = -1;
-      state.currentItemId = null;
-      state.playback.isPlaying = false;
-      return { item: null, stoppedBySleepTimer: false, wrapped: false };
-    }
-    const nextIdx = prevIndex < pl.items.length ? prevIndex : state.repeatMode === 'all' ? 0 : -1;
-    if (nextIdx === -1) {
-      state.currentIndex = -1;
-      state.currentItemId = null;
-      state.playback.isPlaying = false;
-      return { item: null, stoppedBySleepTimer: false, wrapped: false };
-    }
-    state.currentIndex = nextIdx;
-    state.currentItemId = pl.items[nextIdx].id;
-    pl.items[nextIdx].resumeTime = 0;
-    state.playback = {
-      isPlaying: true,
-      currentTime: 0,
-      duration: pl.items[nextIdx].duration || 0,
-      updatedAt: Date.now(),
-    };
-    recordHistory(state, pl.items[nextIdx]);
-    return { item: pl.items[nextIdx], stoppedBySleepTimer: false, wrapped: prevIndex >= pl.items.length };
+  if (!nextItem) {
+    state.playback.isPlaying = false;
+    return none;
   }
-
-  // Shuffle mode
-  if (state.shuffle && pl.items.length > 1) {
-    const candidates = pl.items
-      .map((_, i) => i)
-      .filter((i) => i !== prevIndex);
-    const chosen = candidates[Math.floor(randomFn() * candidates.length)];
-    state.currentIndex = chosen;
-    state.currentItemId = pl.items[chosen].id;
-    state.playback = {
-      isPlaying: true,
-      currentTime: 0,
-      duration: pl.items[chosen].duration || 0,
-      updatedAt: Date.now(),
-    };
-    recordHistory(state, pl.items[chosen]);
-    return { item: pl.items[chosen], stoppedBySleepTimer: false, wrapped: false };
+  if (picked.newRound) {
+    state.shuffleSeed += 1;
+    state.shufflePlayed = [];
   }
-
-  const nextIdx = prevIndex + 1;
-  if (nextIdx < pl.items.length) {
-    state.currentIndex = nextIdx;
-    state.currentItemId = pl.items[nextIdx].id;
-    state.playback = {
-      isPlaying: true,
-      currentTime: state.settings.resumePosition ? pl.items[nextIdx].resumeTime || 0 : 0,
-      duration: pl.items[nextIdx].duration || 0,
-      updatedAt: Date.now(),
-    };
-    recordHistory(state, pl.items[nextIdx]);
-    return { item: pl.items[nextIdx], stoppedBySleepTimer: false, wrapped: false };
-  }
-
-  // Reached the end of queue
-  if (state.repeatMode === 'all') {
-    state.currentIndex = 0;
-    state.currentItemId = pl.items[0].id;
-    pl.items[0].resumeTime = 0;
-    state.playback = {
-      isPlaying: true,
-      currentTime: 0,
-      duration: pl.items[0].duration || 0,
-      updatedAt: Date.now(),
-    };
-    recordHistory(state, pl.items[0]);
-    return { item: pl.items[0], stoppedBySleepTimer: false, wrapped: true };
-  }
-
-  state.playback.isPlaying = false;
-  return { item: null, stoppedBySleepTimer: false, wrapped: false };
+  const item = startItem(state, pl.items.indexOf(nextItem), { fromStart: Boolean(picked.wrapped) });
+  return { ...none, item, wrapped: Boolean(picked.wrapped) };
 }
 
 /**
@@ -596,21 +710,24 @@ export function advanceNext(state, { auto = false, randomFn = Math.random } = {}
 export function advancePrev(state) {
   const pl = getActivePlaylist(state);
   if (!pl || pl.items.length === 0) return null;
-
-  let prevIdx = state.currentIndex - 1;
-  if (prevIdx < 0) {
-    prevIdx = state.repeatMode === 'all' ? pl.items.length - 1 : 0;
+  if (state.shuffle && state.shufflePlayed.length > 1) {
+    const played = state.shufflePlayed.filter((id) => id !== state.currentItemId);
+    const index = pl.items.findIndex((it) => it.id === played[played.length - 1]);
+    if (index !== -1) {
+      state.shufflePlayed = played;
+      return startItem(state, index, { fromStart: true });
+    }
   }
-  state.currentIndex = prevIdx;
-  state.currentItemId = pl.items[prevIdx].id;
-  state.playback = {
-    isPlaying: true,
-    currentTime: 0,
-    duration: pl.items[prevIdx].duration || 0,
-    updatedAt: Date.now(),
-  };
-  recordHistory(state, pl.items[prevIdx]);
-  return pl.items[prevIdx];
+  let prevIdx = state.currentIndex - 1;
+  if (prevIdx < 0) prevIdx = state.repeatMode === 'all' ? pl.items.length - 1 : 0;
+  return startItem(state, prevIdx, { fromStart: true });
+}
+
+export function toggleShuffle(state) {
+  state.shuffle = !state.shuffle;
+  state.shuffleSeed = Math.floor(Math.random() * 0xffffff) + 1;
+  state.shufflePlayed = state.shuffle && state.currentItemId ? [state.currentItemId] : [];
+  return state.shuffle;
 }
 
 /**
@@ -635,7 +752,15 @@ export function clearQueue(state) {
   pl.items = [];
   state.currentIndex = -1;
   state.currentItemId = null;
-  state.playback = { isPlaying: false, currentTime: 0, duration: 0, updatedAt: Date.now() };
+  state.forcedNext = [];
+  state.shufflePlayed = [];
+  state.playback = {
+    isPlaying: false,
+    currentTime: 0,
+    duration: 0,
+    updatedAt: Date.now(),
+    detour: null,
+  };
 }
 
 /**
@@ -696,10 +821,21 @@ export function createPlaylist(state, name) {
     id: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
     createdAt: Date.now(),
+    cursorId: null,
     items: [],
   };
   state.playlists.push(pl);
   return pl;
+}
+
+/** Make a playlist active and return to where the user left off in it. */
+function activatePlaylist(state, pl) {
+  state.activePlaylistId = pl.id;
+  const index = pl.items.findIndex((it) => it.id === pl.cursorId);
+  state.currentIndex = index;
+  state.currentItemId = index === -1 ? null : pl.cursorId;
+  state.forcedNext = [];
+  state.shufflePlayed = state.currentItemId ? [state.currentItemId] : [];
 }
 
 export function deletePlaylist(state, playlistId) {
@@ -708,10 +844,7 @@ export function deletePlaylist(state, playlistId) {
   if (idx === -1) return false;
   state.playlists.splice(idx, 1);
   if (state.activePlaylistId === playlistId) {
-    state.activePlaylistId = DEFAULT_PLAYLIST_ID;
-    state.currentIndex = -1;
-    state.currentItemId = null;
-    state.playback.isPlaying = false;
+    activatePlaylist(state, state.playlists.find((p) => p.id === DEFAULT_PLAYLIST_ID));
   }
   return true;
 }
@@ -720,10 +853,8 @@ export function switchPlaylist(state, playlistId) {
   const pl = state.playlists.find((p) => p.id === playlistId);
   if (!pl) return false;
   if (state.activePlaylistId === playlistId) return true;
-  state.activePlaylistId = playlistId;
-  state.currentIndex = pl.items.length > 0 ? 0 : -1;
-  state.currentItemId = pl.items[0]?.id || null;
-  state.playback.isPlaying = false;
+  getActivePlaylist(state).cursorId = state.currentItemId;
+  activatePlaylist(state, pl);
   return true;
 }
 
@@ -751,37 +882,10 @@ export function findInActiveQueue(state, rawUrl) {
 }
 
 /**
- * Peek at the next item that will play after the current item (or current page URL),
- * without mutating state. Used for the YouTube-style "Up Next in 5s" countdown banner.
+ * What will play next after what this page is showing, without changing anything.
  */
 export function peekNextItem(state, currentPageUrl = '') {
-  const pl = getActivePlaylist(state);
-  if (!pl || pl.items.length === 0) return null;
-
-  if (state.sleepTimer?.mode === 'end_of_track') return null;
-
-  if (state.repeatMode === 'one' && state.currentIndex >= 0 && pl.items[state.currentIndex]) {
-    return pl.items[state.currentIndex];
-  }
-
-  let baseIndex = state.currentIndex;
-  // If queue hasn't started yet (currentIndex === -1), check if the user is already
-  // watching an item in the queue so we don't offer the same video as "Up Next".
-  if (baseIndex < 0 && currentPageUrl) {
-    const found = findInActiveQueue(state, currentPageUrl);
-    if (found.index !== -1) {
-      baseIndex = found.index;
-    }
-  }
-
-  const nextIdx = baseIndex + 1;
-  if (nextIdx >= 0 && nextIdx < pl.items.length) {
-    return pl.items[nextIdx];
-  }
-
-  if (state.repeatMode === 'all' && pl.items.length > 0) {
-    return pl.items[0];
-  }
-
-  return null;
+  const picked = pickNext(state, { auto: true, pageUrl: currentPageUrl });
+  if (!picked || picked.stop) return null;
+  return getActivePlaylist(state).items[picked.index];
 }
