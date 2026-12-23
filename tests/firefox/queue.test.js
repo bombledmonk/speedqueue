@@ -6,7 +6,7 @@
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EXT_BASE, Firefox, sleep, waitFor } from './harness.js';
-import { HOME, HOSTS, SOUND_URL, reel, serve, vid, watch } from './site.js';
+import { HOME, HOSTS, SOUND_URL, facebookReel, reel, serve, vid, watch } from './site.js';
 
 let fx;
 let remote; // an extension page we use to read state and to press "popup" buttons
@@ -320,24 +320,171 @@ describe('things that must never start the queue', () => {
   });
 });
 
-describe('modes', () => {
-  test('a queued reel plays with sound, then the queue moves on', async () => {
-    await send({ type: 'ADD_TO_QUEUE', item: { url: reel(1), title: 'Giraffe' } });
-    await queue('A');
-    await send({ type: 'SELECT_ITEM', focusTab: true, id: (await getState()).playlists[0].items[0].id });
-    const tab = await waitFor(async () => (await fx.tabs()).find((t) => t.currentUrl.includes('instagram.com/reels/DhPyk6Yirf9')), {
-      label: 'the reel to open',
+describe('Videos and Reels are two queues that never mix', () => {
+  const saveReels = async (...urls) => {
+    for (const url of urls) {
+      assert.equal((await send({ type: 'ADD_TO_QUEUE', item: { url } })).lane, 'reels');
+    }
+  };
+  const playReels = () => send({ type: 'NEXT_TRACK', auto: false, lane: 'reels', focusTab: true });
+  /** The tab showing this reel, once it plays with sound and the extension has noticed. */
+  const playsReel = async (url) => {
+    const id = url.match(/reel\/([^/]+)/)[1];
+    const tab = await waitFor(async () => (await fx.tabs()).find((t) => t.currentUrl.includes(id)), {
+      label: `reel ${id} to open`,
+      timeout: 15000,
     });
     await waitFor(
-      () => tab.eval(() => { const v = document.querySelector('video'); return !v.paused && !v.muted && v.currentTime > 0.5; }),
-      { label: 'the reel to play with sound' },
+      () => tab.eval(() => { const v = document.querySelector('video'); return !v.paused && !v.muted && v.currentTime > 0.4; }),
+      { label: `reel ${id} to play with sound`, timeout: 15000 },
     );
-    await sleep(800);
+    await waitFor(async () => {
+      const s = await getState();
+      return s.lane === 'reels' && s.playback.isPlaying && s.playlists[1].items.find((i) => i.id === s.currentItemId)?.canonicalUrl === url;
+    }, { label: `the queue to notice reel ${id}` });
+    return tab;
+  };
+
+  test('a reel leads to the next reel, on either site, and never to a video', async () => {
+    await queue('A', 'B');
+    await saveReels(reel(1), facebookReel(0), reel(2));
+    await playReels();
+    const tab = await playsReel(reel(1));
+    const count = (await fx.tabs()).length;
     await nearlyFinish(tab);
-    await waitFor(async () => (await tab.url()).includes(vid('A')), { label: 'the next video' });
-    await plays(tab, 'A');
+    await playsReel(facebookReel(0));
+    await nearlyFinish(tab);
+    await playsReel(reel(2));
+    await nearlyFinish(tab);
+    await waitFor(async () => (await log(tab)).some((l) => l.endsWith(' ended')), { label: 'the last reel to end' });
+    await sleep(3000);
+    assert.match(await tab.url(), /instagram\.com/, 'after the last one you are simply on Instagram');
+    assert.equal((await fx.tabs()).length, count, 'all in one tab');
+    assert.ok(!(await fx.tabs()).some((t) => t.currentUrl.includes('youtube')));
+    const videos = await send({ type: 'SHOW_LANE', lane: 'videos' });
+    assert.equal(videos.state.currentItemId, null, 'the videos are still waiting');
+    assert.equal(videos.state.playlists[0].items.length, 2);
   });
 
+  test('a video never leads to a reel', async () => {
+    await queue('A');
+    await saveReels(reel(1));
+    const tab = await open(watch('A'));
+    await tab.eval(() => {
+      window.app.autonav = true;
+    });
+    await plays(tab, 'A');
+    await nearlyFinish(tab);
+    await plays(tab, 'Z'); // YouTube carries on by itself
+    await nearlyFinish(tab);
+    await sleep(4000);
+    assert.match(await tab.url(), /youtube/);
+    assert.ok(!(await fx.tabs()).some((t) => t.currentUrl.includes('instagram')));
+  });
+
+  test('Shorts and videos do play into each other, in the order added', async () => {
+    await send({ type: 'ADD_TO_QUEUE', item: { url: 'https://www.youtube.com/shorts/SSSSSSSSSSS', title: 'Short' } });
+    await queue('A');
+    await saveReels(reel(1));
+    await send({ type: 'ADD_TO_QUEUE', item: { url: 'https://www.youtube.com/shorts/TTTTTTTTTTT', title: 'Short' } });
+    await send({ type: 'SELECT_ITEM', index: 0, focusTab: true });
+    const tab = await waitFor(async () => (await fx.tabs()).find((t) => t.currentUrl.includes(vid('S'))), { label: 'the Short' });
+    for (const c of ['S', 'A', 'T']) {
+      await plays(tab, c);
+      if (c !== 'T') await nearlyFinish(tab);
+    }
+  });
+
+  test('watching reels in between: the video waits where it was, at its own speed', async () => {
+    await queue('A', 'B');
+    await saveReels(reel(1), reel(2));
+    await send({ type: 'SELECT_ITEM', index: 0, focusTab: true });
+    const video = await waitFor(async () => (await fx.tabs()).find((t) => t.currentUrl.includes(vid('A'))), { label: 'video tab' });
+    await plays(video, 'A');
+    await send({ type: 'UPDATE_SETTINGS', patch: { playbackRate: 2 } });
+    await video.eval(() => {
+      document.querySelector('video').currentTime = 20;
+    });
+
+    await playReels();
+    const reels = await playsReel(reel(1));
+    await waitFor(async () => (await nowPlaying(video)) === null, { label: 'the video to pause' });
+    assert.equal(await reels.eval(() => document.querySelector('video').playbackRate), 1, 'reels at normal speed');
+    await send({ type: 'UPDATE_SETTINGS', patch: { playbackRate: 1.5 } });
+    await waitFor(() => reels.eval(() => document.querySelector('video').playbackRate === 1.5), { label: 'faster reel' });
+    await nearlyFinish(reels);
+    await playsReel(reel(2));
+    assert.equal(await reels.eval(() => document.querySelector('video').playbackRate), 1.5);
+
+    await send({ type: 'PLAYER_CONTROL', action: 'play', lane: 'videos', focusTab: true });
+    await waitFor(async () => (await nowPlaying(video)) === 'watch:A', { label: 'the video to go on' });
+    const v = await video.eval(() => ({ t: document.querySelector('video').currentTime, rate: document.querySelector('video').playbackRate }));
+    assert.ok(v.t > 19 && v.t < 30, `goes on at ${v.t}`);
+    assert.equal(v.rate, 2);
+    await waitFor(() => reels.eval(() => document.querySelector('video').paused), { label: 'the reel to pause' });
+    await nearlyFinish(video);
+    await waitFor(async () => (await nowPlaying(video)) === 'watch:B', { label: 'video B', timeout: 15000 });
+  });
+
+  test('very short reels that repeat by themselves still move on', async () => {
+    await saveReels(reel(3), reel(1));
+    await playReels();
+    await playsReel(reel(3));
+    await playsReel(reel(1));
+  });
+
+  test('the queue page: switch, Play reels, and a podcast that plays on meanwhile', async () => {
+    await send({ type: 'ADD_TO_QUEUE', item: { url: SOUND_URL, title: 'Episode' } });
+    await saveReels(reel(1), reel(2));
+    const page = await open(`${EXT_BASE}src/player/player.html`);
+    const text = (sel) => page.eval((s) => document.querySelector(s).textContent.trim(), sel);
+    const titles = () => page.eval(() => [...document.querySelectorAll('#queue-list .title')].map((e) => e.textContent));
+    const shows = (sel) => page.eval((s) => document.querySelector(s).getClientRects().length > 0, sel);
+    const episode = () => page.eval(() => { const a = document.getElementById('native-audio'); return !a.paused && a.currentTime > 0.1; });
+    await waitFor(async () => (await titles()).length === 1, { label: 'videos' });
+    assert.equal(await text('#lane-videos'), 'Videos 1');
+    assert.equal(await text('#lane-reels'), 'Reels 2');
+    assert.equal(await shows('#btn-play-reels'), false);
+    await page.click('.queue-item .queue-main');
+    await waitFor(episode, { label: 'episode to play' });
+
+    await page.click('#lane-reels');
+    await waitFor(async () => (await titles()).length === 2, { label: 'reels' });
+    assert.deepEqual(await titles(), ['Instagram reel', 'Instagram reel']);
+    assert.equal(await text('#btn-play-reels'), '▶ Play reels (2)');
+    await page.screenshot('test-output/queue-page-reels.png');
+    await sleep(700);
+    assert.equal(await episode(), true, 'looking at the reels does not stop the podcast');
+
+    await page.click('#btn-play-reels');
+    await playsReel(reel(1));
+    assert.match(await activeUrl(), /instagram/, 'the reel is in front');
+    await waitFor(async () => !(await episode()), { label: 'the podcast to pause' });
+    await waitFor(async () => (await text('#btn-play-reels')) === '▶ Play reels (1)', { label: 'count' });
+
+    await page.eval(async () => browser.tabs.update((await browser.tabs.getCurrent()).id, { active: true }).then(() => true));
+    await page.click('#lane-videos');
+    await waitFor(async () => (await titles())[0] === '▶ Episode', { label: 'videos again' });
+    await page.click('#btn-play');
+    await waitFor(episode, { label: 'the podcast to go on' });
+  });
+
+  test('scrolling the Instagram or Facebook feed never starts anything', async () => {
+    await queue('A');
+    await saveReels(reel(1));
+    for (const url of ['https://www.instagram.com/', 'https://www.facebook.com/']) {
+      const tab = await open(url);
+      await waitFor(() => tab.eval(() => document.querySelector('video').currentTime > 0.5), { label: 'feed video' });
+      await tab.eval(() => window.app.finish());
+      await waitFor(async () => (await log(tab)).includes('ended'), { label: 'feed video to end' });
+      await sleep(2500);
+      assert.equal(await tab.url(), url);
+      await tab.close();
+    }
+  });
+});
+
+describe('modes', () => {
   test('a real video on another site continues into the queue', async () => {
     await queue('A');
     const tab = await open('https://news.example.com/story');

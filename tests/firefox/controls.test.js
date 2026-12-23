@@ -5,7 +5,7 @@
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EXT_BASE, Firefox, sleep, waitFor } from './harness.js';
-import { HOME, HOSTS, reel, serve, vid, watch } from './site.js';
+import { HOME, HOSTS, facebookReel, reel, serve, vid, watch } from './site.js';
 
 const BAR = '#speedqueue-page-controls';
 const HEADER = '#speedqueue-header-button';
@@ -208,7 +208,7 @@ describe('Shorts and reels', () => {
     assert.equal(await label(SHORT, '#nq-add'), '+ Queue');
     await tab.clickShadow(SHORT, '#nq-add');
     const items = await waitFor(async () => {
-      const list = (await getState()).playlists[0].items;
+      const list = (await getState()).playlists[1].items;
       return list.length === 2 && list;
     }, { label: 'both reels' });
     assert.deepEqual(items.map((i) => i.canonicalUrl), [reel(1), reel(2)]);
@@ -241,6 +241,84 @@ describe('Shorts and reels', () => {
     await send({ type: 'UPDATE_SETTINGS', patch: { controlsPlacement: 'floating' } });
     await waitFor(() => has(FLOAT), { label: 'floating button' });
     assert.equal(await has(SHORT), false);
+  });
+});
+
+describe('+ in the normal feeds', () => {
+  const PLUS = '.nq-feed-btn';
+  const mark = (post) => tab.eval((s) => document.querySelector(s)?.textContent ?? null, `${post} ${PLUS}`);
+  const saved = async () => (await getState()).playlists[1].items;
+  /** Our button sits in the top right corner of the picture. */
+  const inCorner = (post) =>
+    tab.eval((p, s) => {
+      const b = document.querySelector(`${p} ${s}`).getBoundingClientRect();
+      const box = document.querySelector(`${p} .box`).getBoundingClientRect();
+      return Math.round(b.top - box.top) === 8 && Math.round(box.right - b.right) === 8 && b.width === 48;
+    }, post, PLUS);
+
+  test('Instagram: one tap saves the reel of that post, and nothing opens', async () => {
+    await tab.goto('https://www.instagram.com/');
+    await waitFor(async () => (await mark('#reel')) === '+' && (await mark('#post')) === '+', { label: 'buttons' });
+    assert.equal(await inCorner('#reel'), true);
+    assert.equal(await mark('#photo'), null, 'photos have none');
+    assert.equal(await mark('#unclear'), null, 'none where it is not clear which reel it is');
+    await tab.click(`#reel ${PLUS}`);
+    await waitFor(async () => (await mark('#reel')) === '✓', { label: 'mark' });
+    await tab.screenshot('test-output/mock-feed-instagram.png');
+    await tab.click(`#post ${PLUS}`);
+    const items = await waitFor(async () => { const l = await saved(); return l.length === 2 && l; }, { label: 'both' });
+    assert.deepEqual(items.map((i) => i.canonicalUrl), [reel(0), reel(1)]);
+    assert.deepEqual(items.map((i) => i.title), ['Dancing at home', 'Baby giraffe hangs on']);
+    assert.deepEqual(items.map((i) => i.author), ['anna.b', 'zoo']);
+    assert.deepEqual(await tab.eval(() => window.app.opened), [], 'the site never saw the taps');
+    assert.equal(await tab.url(), 'https://www.instagram.com/');
+    assert.equal((await getState()).playlists[0].items.length, 0);
+  });
+
+  test('Facebook: the same, by the number of the video', async () => {
+    await tab.goto('https://www.facebook.com/');
+    await waitFor(async () => (await mark('#reel')) === '+' && (await mark('#still')) === '+', { label: 'buttons' });
+    assert.equal(await inCorner('#reel'), true);
+    assert.equal(await mark('#ad'), null, 'ads carry no number');
+    await tab.click(`#reel ${PLUS}`);
+    await waitFor(async () => (await mark('#reel')) === '✓', { label: 'mark' });
+    await tab.click(`#still ${PLUS}`);
+    const items = await waitFor(async () => { const l = await saved(); return l.length === 2 && l; }, { label: 'both' });
+    assert.deepEqual(items.map((i) => i.canonicalUrl), [facebookReel(0), facebookReel(1)]);
+    assert.deepEqual(items.map((i) => i.title), ['Dancing at home', 'Reel by zoo']);
+    assert.deepEqual(await tab.eval(() => window.app.opened), []);
+    assert.equal(await has(FLOAT) && (await visible(FLOAT, '#nq-add')), false, 'the feed itself cannot be queued');
+  });
+
+  test('a post that turns into another one while scrolling is not mixed up', async () => {
+    for (const [url, expected] of [['https://www.instagram.com/', reel(2)], ['https://www.facebook.com/', facebookReel(2)]]) {
+      await send({ type: 'IMPORT_STATE', data: {} });
+      await tab.goto(url);
+      await waitFor(async () => (await mark('#reel')) === '+', { label: 'button' });
+      await tab.click(`#reel ${PLUS}`);
+      await waitFor(async () => (await mark('#reel')) === '✓', { label: 'mark' });
+      await tab.eval(() => window.app.recycle());
+      await waitFor(async () => (await mark('#reel')) === '+', { label: 'the mark to go' });
+      await tab.click(`#reel ${PLUS}`);
+      await waitFor(async () => (await saved()).at(-1)?.canonicalUrl === expected, { label: 'the new one' });
+    }
+  });
+
+  test('can be turned off, and leaves the page alone when idle', async () => {
+    await tab.goto('https://www.instagram.com/');
+    await waitFor(async () => (await mark('#reel')) === '+', { label: 'button' });
+    await sleep(1500);
+    const changes = await tab.eval(async () => {
+      let n = 0;
+      const o = new MutationObserver((l) => { n += l.length; });
+      o.observe(document.body, { childList: true, subtree: true });
+      await new Promise((r) => setTimeout(r, 4000));
+      o.disconnect();
+      return n;
+    });
+    assert.equal(changes, 0, 'no busy loop between us and the page');
+    await send({ type: 'UPDATE_SETTINGS', patch: { showThumbnailButtons: false } });
+    await waitFor(async () => (await mark('#reel')) === null, { label: 'button to go' });
   });
 });
 

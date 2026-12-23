@@ -5,6 +5,7 @@
  */
 
 import {
+  LANES,
   LEGACY_STORAGE_KEY,
   STORAGE_KEY,
   addToQueue,
@@ -17,16 +18,19 @@ import {
   cycleRepeatMode,
   deletePlaylist,
   findInActiveQueue,
+  findPlayable,
   getActivePlaylist,
   getCurrentItem,
   getRemainingCount,
   hydrateState,
+  laneView,
   moveItem,
   peekNextItem,
   playNext,
   playNow,
   removeItem,
   selectItem,
+  switchLane,
   switchPlaylist,
   toggleShuffle,
   updatePlaybackProgress,
@@ -39,6 +43,7 @@ import {
   cleanMediaTitle,
   extractYouTubeId,
   isKnownMediaUrl,
+  laneForUrl,
   parseHttpUrl,
 } from '../shared/media-utils.js';
 
@@ -127,10 +132,15 @@ async function loadState() {
   return hydrateState(stored[STORAGE_KEY] || stored[LEGACY_STORAGE_KEY]);
 }
 
+/** What is stored and what the queue page sees: always from the side of the lane on show. */
+const shownState = (state) => laneView(state, state.shownLane);
+
+const persistState = (state) => browser.storage.local.set({ [STORAGE_KEY]: shownState(state) });
+
 async function saveState(state) {
-  await browser.storage.local.set({ [STORAGE_KEY]: state });
-  await updateBadge(state);
-  broadcastState(state);
+  await persistState(state);
+  await updateBadge(shownState(state));
+  broadcastState(shownState(state));
 }
 
 async function updateBadge(state) {
@@ -156,32 +166,40 @@ function broadcastState(state) {
   // Content scripts receive a minimal, per-tab scoped sync:
   // - queuedCanonicalUrls filtered strictly to the tab's own site (no cross-site probing)
   // - next/current item metadata only for the active player tab or known media hosts
-  const activePl = getActivePlaylist(state);
-  const remainingCount = getRemainingCount(state);
-  const currentItem = getCurrentItem(state);
-  const hasPrev = activePl.items.length > 1;
+  // Each tab hears about the queue for its own kind of site: Videos or Reels.
   const sleepAtEnd = state.sleepTimer.mode === 'end_of_track';
+  const lanes = Object.fromEntries(
+    LANES.map((lane) => {
+      const view = laneView(state, lane);
+      const { items } = getActivePlaylist(view);
+      return [
+        lane,
+        { view, items, remainingCount: getRemainingCount(view), hasPrev: items.length > 1 },
+      ];
+    }),
+  );
 
   browser.tabs
     .query({ url: ['http://*/*', 'https://*/*'] })
     .then((tabs) => {
       for (const tab of tabs) {
         if (!Number.isInteger(tab.id)) continue;
-        const isPlayer = isTabPlayerForCurrentItem(tab, state);
+        const { view, items, remainingCount, hasPrev } = lanes[laneForUrl(tab.url)];
+        const isPlayer = isTabPlayerForCurrentItem(tab, view);
         const allowQueueContext = isPlayer || isKnownMediaUrl(tab.url || '');
-        const tabNextItem = allowQueueContext ? peekNextItem(state, tab.url || '') : null;
+        const tabNextItem = allowQueueContext ? peekNextItem(view, tab.url || '') : null;
         const tabPayload = {
           type: 'NEXTQUEUE_TAB_SYNC',
           isPlayerTab: isPlayer,
-          isBoundTab: tab.id === state.playerTabId,
+          isBoundTab: tab.id === view.playerTabId,
           sleepAtEnd,
-          queuedCanonicalUrls: filterQueuedUrlsForSite(activePl.items, tab.url),
+          queuedCanonicalUrls: filterQueuedUrlsForSite(items, tab.url),
           remainingCount,
           hasPrev,
-          settings: state.settings,
+          settings: view.settings,
         };
         if (allowQueueContext) {
-          tabPayload.currentItem = isPlayer ? currentItem : null;
+          tabPayload.currentItem = isPlayer ? getCurrentItem(view) : null;
           tabPayload.nextItem = tabNextItem;
           tabPayload.hasNext = Boolean(tabNextItem);
         }
@@ -196,6 +214,7 @@ function broadcastProgress(state) {
   browser.runtime
     .sendMessage({
       type: 'NEXTQUEUE_PROGRESS_UPDATED',
+      lane: state.lane,
       playback: state.playback,
       currentItemId: state.currentItemId,
       duration: state.playback.detour ? state.playback.duration : current?.duration ?? 0,
@@ -275,12 +294,15 @@ function isTabPlayerForCurrentItem(tab, state, currentUrlOverride = null) {
 
 /**
  * May we navigate this tab to a queue item? Yes if it shows our player, anything from the queue
- * or history, or any page on a media site. Never if it has moved on to an unrelated site.
+ * or history, or any page on a media site. Never if it has moved on to an unrelated site, or to
+ * one that belongs to the other queue.
  */
 function isReusablePlayerTab(tab, state) {
   if (!tab) return false;
   if (!tab.url) return true; // URL temporarily unavailable; fall back to ID match
-  if (isPlayerPageUrl(tab.url) || isKnownMediaUrl(tab.url)) return true;
+  if (isPlayerPageUrl(tab.url)) return state.lane === 'videos';
+  if (laneForUrl(tab.url) !== state.lane) return false;
+  if (state.lane === 'reels' || isKnownMediaUrl(tab.url)) return true;
   const candidates = [...state.history, ...state.playlists.flatMap((pl) => pl.items)];
   return candidates.some((item) => urlMatchesItem(item, tab.url));
 }
@@ -308,7 +330,33 @@ async function findTabPlayingElsewhere(state, thisTabId) {
   return (await probeTab(tab.id))?.playing ? tab : null;
 }
 
-async function openOrNavigatePlayerTab(
+/** This lane plays in that tab from now on. A tab serves one queue at a time. */
+function bindPlayerTab(state, tabId) {
+  state.playerTabId = tabId;
+  if (tabId !== null && state.parked.playerTabId === tabId) {
+    state.parked.playerTabId = null;
+    state.parked.playback = { ...state.parked.playback, isPlaying: false, detour: null };
+  }
+}
+
+/** Starting one queue pauses the other. It keeps its tab and its place. */
+function pauseOtherLane(state) {
+  const { parked } = state;
+  parked.playback = { ...parked.playback, isPlaying: false };
+  parked.autoplayIntent = null;
+  if (parked.playerTabId === state.playerTabId) return;
+  // Not awaited: a tab that Android has frozen may never answer.
+  sendCommandToPlayerTab(parked.playerTabId, { type: 'NEXTQUEUE_CONTROL', action: 'pause' });
+}
+
+async function openOrNavigatePlayerTab(state, item, options = {}) {
+  const tab = await showItemInTab(state, item, options);
+  // (Moving on by itself is not "starting": something in the other lane may be playing on purpose.)
+  if (tab && !options.auto) pauseOtherLane(state);
+  return tab;
+}
+
+async function showItemInTab(
   state,
   item,
   { focusTab = false, adoptTabId = null, sameTabId = null, playerPageTabId = null, restart = false } = {},
@@ -341,7 +389,7 @@ async function openOrNavigatePlayerTab(
     // Always bring a new tab to the front: browsers refuse to start media in a tab that has
     // never been looked at, so a background tab would just sit there silent.
     const created = await browser.tabs.create({ url: targetUrl, active: true });
-    state.playerTabId = created.id;
+    bindPlayerTab(state, created.id);
     return created;
   }
 
@@ -349,7 +397,7 @@ async function openOrNavigatePlayerTab(
   if (boundTab && boundTab.id !== tab.id) {
     await sendCommandToPlayerTab(boundTab.id, { type: 'NEXTQUEUE_CONTROL', action: 'pause' });
   }
-  state.playerTabId = tab.id;
+  bindPlayerTab(state, tab.id);
   const alive = Boolean(await probeTab(tab.id));
   // A tab Android has unloaded cannot start media until it is in front again.
   const focus = focusTab || !alive;
@@ -466,10 +514,11 @@ browser.runtime.onStartup.addListener(() => {
     const state = await loadState();
     // Nothing is actively playing after a full browser restart; never trust a persisted
     // tab ID (tab IDs may be reused by restored/unrelated tabs and cause stray overlays).
-    state.playerTabId = null;
-    state.playback.isPlaying = false;
-    state.playback.detour = null;
-    state.autoplayIntent = null;
+    for (const lane of LANES) {
+      switchLane(state, lane);
+      releasePlayerTab(state);
+      state.autoplayIntent = null;
+    }
     // Clear expired sleep timer
     if (state.sleepTimer.mode === 'duration' && state.sleepTimer.endsAt <= Date.now()) {
       state.sleepTimer = { mode: 'off', endsAt: 0 };
@@ -478,15 +527,25 @@ browser.runtime.onStartup.addListener(() => {
   });
 });
 
+function releasePlayerTab(state) {
+  state.playerTabId = null;
+  state.playback = { ...state.playback, isPlaying: false, detour: null };
+}
+
+/** Switch to the lane that plays in this tab. False if neither does. */
+function enterLaneOfTab(state, tabId) {
+  const lane = LANES.find((l) => laneView(state, l).playerTabId === tabId);
+  if (!lane) return false;
+  switchLane(state, lane);
+  return true;
+}
+
 browser.tabs.onRemoved.addListener((tabId) => {
   withStateLock(async () => {
     const state = await loadState();
-    if (state.playerTabId === tabId) {
-      state.playerTabId = null;
-      state.playback.isPlaying = false;
-      state.playback.detour = null;
-      await saveState(state);
-    }
+    if (!enterLaneOfTab(state, tabId)) return;
+    releasePlayerTab(state);
+    await saveState(state);
   });
 });
 
@@ -494,14 +553,12 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status !== 'complete') return;
   return withStateLock(async () => {
     const state = await loadState();
-    if (state.playerTabId !== tabId) return;
+    if (!enterLaneOfTab(state, tabId)) return;
     const tab = await getValidPlayerTab(tabId);
     const current = getCurrentItem(state);
     if (!isReusablePlayerTab(tab, state)) {
       // The user took this tab to an unrelated site; let go of it so we never touch it again.
-      state.playerTabId = null;
-      state.playback.isPlaying = false;
-      state.playback.detour = null;
+      releasePlayerTab(state);
       await saveState(state);
       return;
     }
@@ -520,13 +577,31 @@ browser.alarms.onAlarm.addListener((alarm) => {
   withStateLock(async () => {
     const state = await loadState();
     state.sleepTimer = { mode: 'off', endsAt: 0 };
-    state.playback.isPlaying = false;
-    if (Number.isInteger(state.playerTabId)) {
-      await sendCommandToPlayerTab(state.playerTabId, { type: 'NEXTQUEUE_CONTROL', action: 'pause' });
+    for (const lane of LANES) {
+      switchLane(state, lane);
+      state.playback = { ...state.playback, isPlaying: false };
+      if (Number.isInteger(state.playerTabId)) {
+        await sendCommandToPlayerTab(state.playerTabId, { type: 'NEXTQUEUE_CONTROL', action: 'pause' });
+      }
     }
     await saveState(state);
   });
 });
+
+/**
+ * Which queue a message is about: the one an item belongs in, the one for the page that sent it,
+ * or (from our own pages) the one named or on show.
+ */
+function laneOfMessage(message, sender, fromContentScript, state) {
+  if (['ADD_TO_QUEUE', 'PLAY_NEXT', 'PLAY_NOW'].includes(message.type)) {
+    return laneForUrl(parseHttpUrl(message.item?.url));
+  }
+  if (fromContentScript) {
+    const about = [message.url, message.currentUrl, message.media?.url, message.progress?.url];
+    return laneForUrl(about.find((u) => typeof u === 'string' && u) || sender.url);
+  }
+  return LANES.includes(message.lane) ? message.lane : state.lane;
+}
 
 browser.runtime.onMessage.addListener((message, sender) => {
   if (!message || typeof message.type !== 'string') return undefined;
@@ -546,264 +621,299 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
 
   return withStateLock(async () => {
-    const state = await loadState();
-    const senderTabId = sender?.tab?.id ?? null;
-    const playerPageTabId = fromExtensionPage && isPlayerPageUrl(sender.url) ? senderTabId : null;
+    const res = await handleMessage(message, sender, fromExtensionPage);
+    if (res?.state) res.state = shownState(res.state);
+    return res;
+  });
+});
 
-    switch (message.type) {
-      case 'GET_STATE': {
-        const current = getCurrentItem(state);
-        return {
-          ok: true,
-          state,
-          isPlayerTab: senderTabId !== null && senderTabId === state.playerTabId,
-          currentItem: current,
-          remainingCount: getRemainingCount(state),
-          hasNext: hasNextTrack(state),
-          hasPrev: getActivePlaylist(state).items.length > 1,
-        };
+async function handleMessage(message, sender, fromExtensionPage) {
+  const fromContentScript = !fromExtensionPage;
+  const state = await loadState();
+  // From here on "the queue" means the queue this message is about.
+  const lane = laneOfMessage(message, sender, fromContentScript, state);
+  switchLane(state, lane);
+  const senderTabId = sender?.tab?.id ?? null;
+  const playerPageTabId = fromExtensionPage && isPlayerPageUrl(sender.url) ? senderTabId : null;
+
+  switch (message.type) {
+    case 'GET_STATE': {
+      const current = getCurrentItem(state);
+      return {
+        ok: true,
+        state,
+        isPlayerTab: senderTabId !== null && senderTabId === state.playerTabId,
+        currentItem: current,
+        remainingCount: getRemainingCount(state),
+        hasNext: hasNextTrack(state),
+        hasPrev: getActivePlaylist(state).items.length > 1,
+      };
+    }
+
+    case 'GET_TAB_CONTEXT': {
+      const queryUrl =
+        typeof message.url === 'string' && message.url
+          ? message.url.slice(0, 2048)
+          : sender?.tab?.url || '';
+      const activePl = getActivePlaylist(state);
+      const currentForPlayer = getCurrentItem(state);
+      const isThisPlayerTab =
+        senderTabId !== null &&
+        senderTabId === state.playerTabId &&
+        (isPlayerPageUrl(sender?.url || '') ||
+          isPlayerPageUrl(sender?.tab?.url || '') ||
+          urlMatchesItem(currentForPlayer, queryUrl));
+      const allowedQueueContext =
+        fromExtensionPage ||
+        isThisPlayerTab ||
+        message.hasMedia === true ||
+        isKnownMediaUrl(queryUrl);
+      const found = queryUrl ? findInActiveQueue(state, queryUrl) : { index: -1, item: null };
+      const nextItem = allowedQueueContext && queryUrl ? peekNextItem(state, queryUrl) : null;
+      return {
+        ok: true,
+        isPlayerTab: isThisPlayerTab,
+        isBoundTab: senderTabId !== null && senderTabId === state.playerTabId,
+        sleepAtEnd: state.sleepTimer.mode === 'end_of_track',
+        shouldAutoplay: Boolean(isThisPlayerTab && shouldAutoplay(state)),
+        inQueue: found.index !== -1,
+        queueIndex: found.index,
+        queuedCanonicalUrls: filterQueuedUrlsForSite(activePl.items, queryUrl),
+        remainingCount: getRemainingCount(state),
+        currentItem: isThisPlayerTab ? currentForPlayer : null,
+        nextItem,
+        hasNext: Boolean(nextItem),
+        hasPrev: activePl.items.length > 1,
+        settings: state.settings,
+        playback: isThisPlayerTab ? state.playback : null,
+        sleepTimer: isThisPlayerTab ? state.sleepTimer : null,
+      };
+    }
+
+    case 'GET_ACTIVE_TAB_MEDIA': {
+      const [activeTab] = await browser.tabs.query({ active: true, currentWindow: true });
+      if (!activeTab) return { ok: true, media: null, tabId: null };
+      const media = await scrapeTabInfo(activeTab.id);
+      return { ok: true, media, tabId: activeTab.id };
+    }
+
+    // The user started something in a tab. The queue follows them there, unless another tab is
+    // still playing (then this is a side video and the queue stays where it is).
+    case 'MEDIA_PLAYING': {
+      if (senderTabId === null) return { ok: false, ignored: true };
+      const pageUrl = parseHttpUrl(message.media?.url) || sender?.tab?.url || '';
+      if (!isKnownMediaUrl(sender.url) && getActivePlaylist(state).items.length === 0) {
+        return { ok: true, ignored: true };
       }
-
-      case 'GET_TAB_CONTEXT': {
-        const queryUrl =
-          typeof message.url === 'string' && message.url
-            ? message.url.slice(0, 2048)
-            : sender?.tab?.url || '';
-        const activePl = getActivePlaylist(state);
-        const currentForPlayer = getCurrentItem(state);
-        const isThisPlayerTab =
-          senderTabId !== null &&
-          senderTabId === state.playerTabId &&
-          (isPlayerPageUrl(sender?.url || '') ||
-            isPlayerPageUrl(sender?.tab?.url || '') ||
-            urlMatchesItem(currentForPlayer, queryUrl));
-        const allowedQueueContext =
-          fromExtensionPage ||
-          isThisPlayerTab ||
-          message.hasMedia === true ||
-          isKnownMediaUrl(queryUrl);
-        const found = queryUrl ? findInActiveQueue(state, queryUrl) : { index: -1, item: null };
-        const nextItem = allowedQueueContext && queryUrl ? peekNextItem(state, queryUrl) : null;
-        return {
-          ok: true,
-          isPlayerTab: isThisPlayerTab,
-          isBoundTab: senderTabId !== null && senderTabId === state.playerTabId,
-          sleepAtEnd: state.sleepTimer.mode === 'end_of_track',
-          shouldAutoplay: Boolean(isThisPlayerTab && shouldAutoplay(state)),
-          inQueue: found.index !== -1,
-          queueIndex: found.index,
-          queuedCanonicalUrls: filterQueuedUrlsForSite(activePl.items, queryUrl),
-          remainingCount: getRemainingCount(state),
-          currentItem: isThisPlayerTab ? currentForPlayer : null,
-          nextItem,
-          hasNext: Boolean(nextItem),
-          hasPrev: activePl.items.length > 1,
-          settings: state.settings,
-          playback: isThisPlayerTab ? state.playback : null,
-          sleepTimer: isThisPlayerTab ? state.sleepTimer : null,
-        };
+      if (await findTabPlayingElsewhere(state, senderTabId)) {
+        return { ok: true, ignored: true, reason: 'other-tab-playing' };
       }
+      bindPlayerTab(state, senderTabId);
+      // The queue page opens on what you are watching.
+      if (sender.tab.active) state.shownLane = lane;
+      alignToWatching(state, pageUrl);
+      const onCurrent = urlMatchesItem(getCurrentItem(state), pageUrl);
+      state.playback.isPlaying = true;
+      state.playback.detour = onCurrent
+        ? null
+        : {
+            url: pageUrl,
+            title: String(message.media?.title || '').slice(0, 300),
+            author: String(message.media?.author || '').slice(0, 120),
+            thumbnail: String(message.media?.thumbnail || '').slice(0, 2048),
+          };
+      if (onCurrent) state.autoplayIntent = null;
+      await saveState(state);
+      return { ok: true, isPlayerTab: onCurrent };
+    }
 
-      case 'GET_ACTIVE_TAB_MEDIA': {
-        const [activeTab] = await browser.tabs.query({ active: true, currentWindow: true });
-        if (!activeTab) return { ok: true, media: null, tabId: null };
-        const media = await scrapeTabInfo(activeTab.id);
-        return { ok: true, media, tabId: activeTab.id };
+    // Asked a few seconds before the end of a video: will the queue take over in this tab?
+    case 'CAN_ADVANCE': {
+      const pageUrl = typeof message.url === 'string' ? message.url : '';
+      const elsewhere = await findTabPlayingElsewhere(state, senderTabId);
+      const nextItem = elsewhere ? null : peekNextItem(state, pageUrl);
+      return {
+        ok: true,
+        allowed: !elsewhere && state.settings.autoAdvance,
+        nextItem,
+        sleepAtEnd: !elsewhere && state.sleepTimer.mode === 'end_of_track',
+      };
+    }
+
+    case 'ADD_TO_QUEUE': {
+      const parsed = parseHttpUrl(message.item?.url);
+      if (!parsed) return { ok: false, error: 'Invalid HTTP(S) URL' };
+      const res = addToQueue(state, { ...message.item, url: parsed });
+      if (!res.item) return { ok: false, error: res.full ? 'Queue is full' : 'Invalid media item' };
+      await saveState(state);
+      return { ok: true, ...res, lane, state };
+    }
+
+    case 'PLAY_NEXT': {
+      const parsed = parseHttpUrl(message.item?.url);
+      if (!parsed) return { ok: false, error: 'Invalid HTTP(S) URL' };
+      const res = playNext(state, { ...message.item, url: parsed });
+      if (!res.item) return { ok: false, error: res.full ? 'Queue is full' : 'Invalid media item' };
+      await saveState(state);
+      return { ok: true, ...res, lane, state };
+    }
+
+    case 'PLAY_NOW': {
+      const parsed = parseHttpUrl(message.item?.url);
+      if (!parsed) return { ok: false, error: 'Invalid HTTP(S) URL' };
+      const res = playNow(state, { ...message.item, url: parsed });
+      if (!res.item) return { ok: false, error: res.full ? 'Queue is full' : 'Invalid media item' };
+      await openOrNavigatePlayerTab(state, res.item, {
+        focusTab: Boolean(message.focusTab),
+        adoptTabId: Number.isInteger(message.adoptTabId) ? message.adoptTabId : senderTabId,
+        playerPageTabId,
+      });
+      state.shownLane = state.lane;
+      await saveState(state);
+      return { ok: true, ...res, state };
+    }
+
+    case 'SELECT_ITEM': {
+      const { items } = getActivePlaylist(state);
+      const wanted =
+        typeof message.id === 'string' ? items.find((it) => it.id === message.id) : items[message.index];
+      let item;
+      if (wanted && laneForUrl(wanted.url) !== state.lane) {
+        // A reel in a playlist the user made: it plays in the Reels queue, never between videos.
+        switchLane(state, laneForUrl(wanted.url));
+        item = playNow(state, { ...wanted, id: undefined }).item;
+      } else {
+        item = wanted ? selectItem(state, { id: wanted.id }) : null;
       }
+      if (!item) return { ok: false, error: 'Item not found' };
+      await openOrNavigatePlayerTab(state, item, {
+        focusTab: Boolean(message.focusTab),
+        playerPageTabId,
+      });
+      state.shownLane = state.lane;
+      await saveState(state);
+      return { ok: true, item, state };
+    }
 
-      // The user started something in a tab. The queue follows them there, unless another tab is
-      // still playing (then this is a side video and the queue stays where it is).
-      case 'MEDIA_PLAYING': {
-        if (senderTabId === null) return { ok: false, ignored: true };
-        const pageUrl = parseHttpUrl(message.media?.url) || sender?.tab?.url || '';
-        if (!isKnownMediaUrl(sender.url) && getActivePlaylist(state).items.length === 0) {
-          return { ok: true, ignored: true };
-        }
-        if (await findTabPlayingElsewhere(state, senderTabId)) {
-          return { ok: true, ignored: true, reason: 'other-tab-playing' };
-        }
-        state.playerTabId = senderTabId;
-        alignToWatching(state, pageUrl);
-        const onCurrent = urlMatchesItem(getCurrentItem(state), pageUrl);
-        state.playback.isPlaying = true;
-        state.playback.detour = onCurrent
-          ? null
-          : {
-              url: pageUrl,
-              title: String(message.media?.title || '').slice(0, 300),
-              author: String(message.media?.author || '').slice(0, 120),
-              thumbnail: String(message.media?.thumbnail || '').slice(0, 2048),
-            };
-        if (onCurrent) state.autoplayIntent = null;
-        await saveState(state);
-        return { ok: true, isPlayerTab: onCurrent };
-      }
-
-      // Asked a few seconds before the end of a video: will the queue take over in this tab?
-      case 'CAN_ADVANCE': {
-        const pageUrl = typeof message.url === 'string' ? message.url : '';
-        const elsewhere = await findTabPlayingElsewhere(state, senderTabId);
-        const nextItem = elsewhere ? null : peekNextItem(state, pageUrl);
-        return {
-          ok: true,
-          allowed: !elsewhere && state.settings.autoAdvance,
-          nextItem,
-          sleepAtEnd: !elsewhere && state.sleepTimer.mode === 'end_of_track',
-        };
-      }
-
-      case 'ADD_TO_QUEUE': {
-        const parsed = parseHttpUrl(message.item?.url);
-        if (!parsed) return { ok: false, error: 'Invalid HTTP(S) URL' };
-        const res = addToQueue(
-          state,
-          { ...message.item, url: parsed },
-          { playlistId: message.playlistId || null },
-        );
-        if (!res.item) return { ok: false, error: res.full ? 'Queue is full' : 'Invalid media item' };
-        await saveState(state);
-        return { ok: true, ...res, state };
-      }
-
-      case 'PLAY_NEXT': {
-        const parsed = parseHttpUrl(message.item?.url);
-        if (!parsed) return { ok: false, error: 'Invalid HTTP(S) URL' };
-        const res = playNext(state, { ...message.item, url: parsed });
-        if (!res.item) return { ok: false, error: res.full ? 'Queue is full' : 'Invalid media item' };
-        await saveState(state);
-        return { ok: true, ...res, state };
-      }
-
-      case 'PLAY_NOW': {
-        const parsed = parseHttpUrl(message.item?.url);
-        if (!parsed) return { ok: false, error: 'Invalid HTTP(S) URL' };
-        const res = playNow(state, { ...message.item, url: parsed });
-        if (!res.item) return { ok: false, error: res.full ? 'Queue is full' : 'Invalid media item' };
-        await openOrNavigatePlayerTab(state, res.item, {
-          focusTab: Boolean(message.focusTab),
-          adoptTabId: Number.isInteger(message.adoptTabId) ? message.adoptTabId : senderTabId,
-          playerPageTabId,
-        });
-        await saveState(state);
-        return { ok: true, ...res, state };
-      }
-
-      case 'SELECT_ITEM': {
-        const item = selectItem(state, {
-          id: typeof message.id === 'string' ? message.id : null,
-          index: Number.isInteger(message.index) ? message.index : null,
-        });
-        if (!item) return { ok: false, error: 'Item not found' };
-        await openOrNavigatePlayerTab(state, item, {
-          focusTab: Boolean(message.focusTab),
-          playerPageTabId,
-        });
-        await saveState(state);
-        return { ok: true, item, state };
-      }
-
-      case 'REMOVE_ITEM': {
-        const res = removeItem(state, message.id, { playlistId: message.playlistId || null });
-        // Removing what is playing right now moves on to the item after it.
-        if (res.removedWasCurrent && state.playback.isPlaying && !state.playback.detour) {
-          const following =
-            res.followingIndex === null ? null : selectItem(state, { index: res.followingIndex });
-          if (following) {
-            await openOrNavigatePlayerTab(state, following, { focusTab: false });
-          } else {
-            state.playback.isPlaying = false;
-            await sendCommandToPlayerTab(state.playerTabId, {
-              type: 'NEXTQUEUE_CONTROL',
-              action: 'pause',
-            });
-          }
-        }
-        await saveState(state);
-        return { ok: true, ...res, state };
-      }
-
-      case 'MOVE_ITEM': {
-        const moved = moveItem(state, message.fromIndex, message.toIndex);
-        if (moved) await saveState(state);
-        return { ok: moved, state };
-      }
-
-      case 'NEXT_TRACK': {
-        const auto = Boolean(message.auto);
-        if (auto && !state.settings.autoAdvance) {
-          state.playback.isPlaying = false;
-          await saveState(state);
-          return { ok: true, advanced: false, item: null, state };
-        }
-
-        let pageUrl = '';
-        if (fromContentScript) {
-          pageUrl = typeof message.currentUrl === 'string' ? message.currentUrl.slice(0, 2048) : sender.url;
-          const elsewhere = await findTabPlayingElsewhere(state, senderTabId);
-          if (elsewhere && (auto || !isKnownMediaUrl(sender.url))) {
-            // Something else is still playing: a side video ending must not move the queue.
-            return { ok: true, advanced: false, ignored: true, reason: 'other-tab-playing' };
-          }
-          if (elsewhere) {
-            await sendCommandToPlayerTab(elsewhere.id, { type: 'NEXTQUEUE_CONTROL', action: 'pause' });
-          }
-          // The queue continues in the tab the user was just watching.
-          state.playerTabId = senderTabId;
-          alignToWatching(state, pageUrl);
+    case 'REMOVE_ITEM': {
+      const res = removeItem(state, message.id, { playlistId: message.playlistId || null });
+      // Removing what is playing right now moves on to the item after it.
+      if (res.removedWasCurrent && state.playback.isPlaying && !state.playback.detour) {
+        const following =
+          res.followingIndex === null
+            ? null
+            : selectItem(state, { index: findPlayable(state, res.followingIndex) });
+        if (following) {
+          await openOrNavigatePlayerTab(state, following, { focusTab: false, auto: true });
         } else {
-          const playerTab = await getValidPlayerTab(state.playerTabId);
-          if (playerTab && !isPlayerPageUrl(playerTab.url)) pageUrl = playerTab.url || '';
-        }
-
-        const res = advanceNext(state, { auto, pageUrl });
-        if (res.item) {
-          await openOrNavigatePlayerTab(state, res.item, {
-            focusTab: false,
-            sameTabId: fromContentScript ? senderTabId : null,
-            restart: Boolean(res.repeatedOne),
-          });
-          if (res.repeatedOne) {
-            await sendCommandToPlayerTab(state.playerTabId, {
-              type: 'NEXTQUEUE_CONTROL',
-              action: 'restart',
-            });
-          }
-        } else if (res.stoppedBySleepTimer) {
+          state.playback.isPlaying = false;
           await sendCommandToPlayerTab(state.playerTabId, {
             type: 'NEXTQUEUE_CONTROL',
             action: 'pause',
           });
         }
+      }
+      await saveState(state);
+      return { ok: true, ...res, state };
+    }
+
+    case 'MOVE_ITEM': {
+      const moved = moveItem(state, message.fromIndex, message.toIndex);
+      if (moved) await saveState(state);
+      return { ok: moved, state };
+    }
+
+    case 'NEXT_TRACK': {
+      const auto = Boolean(message.auto);
+      if (auto && !state.settings.autoAdvance) {
+        state.playback.isPlaying = false;
         await saveState(state);
-        return { ok: true, advanced: Boolean(res.item), ...res, state };
+        return { ok: true, advanced: false, item: null, state };
       }
 
-      case 'PREV_TRACK': {
-        // Content scripts may only control previous track from the active player tab.
-        if (fromContentScript && (senderTabId === null || senderTabId !== state.playerTabId)) {
-          return { ok: false, ignored: true };
+      let pageUrl = '';
+      if (fromContentScript) {
+        pageUrl = typeof message.currentUrl === 'string' ? message.currentUrl.slice(0, 2048) : sender.url;
+        const elsewhere = await findTabPlayingElsewhere(state, senderTabId);
+        if (elsewhere && (auto || !isKnownMediaUrl(sender.url))) {
+          // Something else is still playing: a side video ending must not move the queue.
+          return { ok: true, advanced: false, ignored: true, reason: 'other-tab-playing' };
         }
-        // "Previous" while off on another video goes back to the queue item it interrupted.
-        const wandered = fromContentScript && !urlMatchesItem(getCurrentItem(state), sender.url);
-        const item = (wandered && getCurrentItem(state)) || advancePrev(state);
-        if (item) {
-          await openOrNavigatePlayerTab(state, item, { focusTab: false, restart: true });
+        if (elsewhere) {
+          await sendCommandToPlayerTab(elsewhere.id, { type: 'NEXTQUEUE_CONTROL', action: 'pause' });
         }
-        await saveState(state);
-        return { ok: true, item, state };
+        // The queue continues in the tab the user was just watching.
+        bindPlayerTab(state, senderTabId);
+        alignToWatching(state, pageUrl);
+      } else {
+        const playerTab = await getValidPlayerTab(state.playerTabId);
+        if (playerTab && !isPlayerPageUrl(playerTab.url)) pageUrl = playerTab.url || '';
       }
 
-      case 'PLAYER_CONTROL': {
-        const action = message.action;
-        if (!['play', 'pause', 'toggle', 'restart', 'seekTo', 'seekBy', 'setRate'].includes(action)) {
-          return { ok: false, error: 'Invalid control action' };
+      const res = advanceNext(state, { auto, pageUrl });
+      if (res.item) {
+        await openOrNavigatePlayerTab(state, res.item, {
+          auto,
+          focusTab: fromExtensionPage && Boolean(message.focusTab),
+          sameTabId: fromContentScript ? senderTabId : null,
+          restart: Boolean(res.repeatedOne),
+        });
+        if (res.repeatedOne) {
+          await sendCommandToPlayerTab(state.playerTabId, {
+            type: 'NEXTQUEUE_CONTROL',
+            action: 'restart',
+          });
         }
-        const current = getCurrentItem(state);
+      } else if (res.stoppedBySleepTimer) {
+        await sendCommandToPlayerTab(state.playerTabId, {
+          type: 'NEXTQUEUE_CONTROL',
+          action: 'pause',
+        });
+      }
+      await saveState(state);
+      return { ok: true, advanced: Boolean(res.item), ...res, state };
+    }
 
-        // If user hits play/toggle when no player tab exists yet, launch current or first item!
-        if ((action === 'play' || action === 'toggle') && !Number.isInteger(state.playerTabId)) {
-          const itemToPlay = current || selectItem(state, { index: 0 });
-          if (!itemToPlay) return { ok: false, error: 'Queue is empty' };
+    case 'PREV_TRACK': {
+      // Content scripts may only control previous track from the active player tab.
+      if (fromContentScript && (senderTabId === null || senderTabId !== state.playerTabId)) {
+        return { ok: false, ignored: true };
+      }
+      // "Previous" while off on another video goes back to the queue item it interrupted.
+      const wandered = fromContentScript && !urlMatchesItem(getCurrentItem(state), sender.url);
+      const item = (wandered && getCurrentItem(state)) || advancePrev(state);
+      if (item) {
+        await openOrNavigatePlayerTab(state, item, { focusTab: false, restart: true });
+      }
+      await saveState(state);
+      return { ok: true, item, state };
+    }
+
+    case 'PLAYER_CONTROL': {
+      const action = message.action;
+      if (!['play', 'pause', 'toggle', 'restart', 'seekTo', 'seekBy', 'setRate'].includes(action)) {
+        return { ok: false, error: 'Invalid control action' };
+      }
+      const current = getCurrentItem(state);
+      const firstItem = () => selectItem(state, { index: findPlayable(state) });
+
+      // If user hits play/toggle when no player tab exists yet, launch current or first item!
+      if ((action === 'play' || action === 'toggle') && !Number.isInteger(state.playerTabId)) {
+        const itemToPlay = current || firstItem();
+        if (!itemToPlay) return { ok: false, error: 'Queue is empty' };
+        state.playback.isPlaying = true;
+        await openOrNavigatePlayerTab(state, itemToPlay, {
+          focusTab: Boolean(message.focusTab),
+          playerPageTabId,
+        });
+        await saveState(state);
+        return { ok: true, state };
+      }
+
+      const existing = await getValidPlayerTab(state.playerTabId);
+      if (!existing) {
+        const itemToPlay = action === 'play' || action === 'toggle' ? current || firstItem() : null;
+        if (itemToPlay) {
           state.playback.isPlaying = true;
           await openOrNavigatePlayerTab(state, itemToPlay, {
             focusTab: Boolean(message.focusTab),
@@ -812,247 +922,250 @@ browser.runtime.onMessage.addListener((message, sender) => {
           await saveState(state);
           return { ok: true, state };
         }
-
-        const existing = await getValidPlayerTab(state.playerTabId);
-        if (!existing) {
-          const itemToPlay = current || selectItem(state, { index: 0 });
-          if (itemToPlay && (action === 'play' || action === 'toggle')) {
-            state.playback.isPlaying = true;
-            await openOrNavigatePlayerTab(state, itemToPlay, {
-            focusTab: Boolean(message.focusTab),
-            playerPageTabId,
-          });
-            await saveState(state);
-            return { ok: true, state };
-          }
-          state.playerTabId = null;
-          state.playback.isPlaying = false;
-          await saveState(state);
-          return { ok: false, error: 'Player tab closed' };
-        }
-
-        await sendCommandToPlayerTab(existing.id, {
-          type: 'NEXTQUEUE_CONTROL',
-          action,
-          value: message.value,
-        });
-        if (action === 'play') state.playback.isPlaying = true;
-        if (action === 'pause') state.playback.isPlaying = false;
-        if (action === 'toggle') state.playback.isPlaying = !state.playback.isPlaying;
-        if (action === 'seekTo' && Number.isFinite(message.value)) {
-          state.playback.currentTime = Math.max(0, message.value);
-        }
+        state.playerTabId = null;
+        state.playback.isPlaying = false;
         await saveState(state);
-        return { ok: true, state };
+        return { ok: false, error: 'Player tab closed' };
       }
 
-      case 'FOCUS_PLAYER_TAB': {
-        const candidate = await getValidPlayerTab(state.playerTabId);
-        const existing = isReusablePlayerTab(candidate, state) ? candidate : null;
-        if (existing) {
-          await browser.tabs.update(existing.id, { active: true });
-          return { ok: true };
-        }
-        if (candidate && !existing) {
-          state.playerTabId = null;
-          await saveState(state);
-        }
-        // Never start playback implicitly just from tapping "Media Tab".
-        return { ok: false, error: 'No playing media tab' };
+      await sendCommandToPlayerTab(existing.id, {
+        type: 'NEXTQUEUE_CONTROL',
+        action,
+        value: message.value,
+      });
+      if (action === 'play') state.playback.isPlaying = true;
+      if (action === 'pause') state.playback.isPlaying = false;
+      if (action === 'toggle') state.playback.isPlaying = !state.playback.isPlaying;
+      if (state.playback.isPlaying && ['play', 'toggle', 'restart'].includes(action)) pauseOtherLane(state);
+      if (action === 'seekTo' && Number.isFinite(message.value)) {
+        state.playback.currentTime = Math.max(0, message.value);
       }
+      await saveState(state);
+      return { ok: true, state };
+    }
 
-      case 'OPEN_FULL_PLAYER': {
+    case 'FOCUS_PLAYER_TAB': {
+      const candidate = await getValidPlayerTab(state.playerTabId);
+      const existing = isReusablePlayerTab(candidate, state) ? candidate : null;
+      if (existing) {
+        await browser.tabs.update(existing.id, { active: true });
+        return { ok: true };
+      }
+      if (candidate && !existing) {
+        state.playerTabId = null;
+        await saveState(state);
+      }
+      // Never start playback implicitly just from tapping "Media Tab".
+      return { ok: false, error: 'No playing media tab' };
+    }
+
+    case 'OPEN_FULL_PLAYER': {
+      if (fromContentScript) {
+        state.shownLane = lane; // from a reel you get the reels, from a video the videos
         // Coming from a media page with no player tab yet: play the next pick there instead of
         // piling up tabs.
         if (
-          fromContentScript &&
           isKnownMediaUrl(sender.url) &&
           !isReusablePlayerTab(await getValidPlayerTab(state.playerTabId), state)
         ) {
-          state.playerTabId = senderTabId;
-          await saveState(state);
+          bindPlayerTab(state, senderTabId);
         }
-        const url = browser.runtime.getURL('src/player/player.html');
-        // Reuse an already-open full queue tab if present (avoids duplicate queue tabs)
-        try {
-          const openTabs = await browser.tabs.query({});
-          const existingPlayer = (openTabs || []).find((t) => isPlayerPageUrl(t.url || ''));
-          if (existingPlayer && Number.isInteger(existingPlayer.id)) {
-            await browser.tabs.update(existingPlayer.id, { active: true });
-            return { ok: true, focused: true };
-          }
-        } catch {
-          // Fall through to creating a new tab
-        }
-        await browser.tabs.create({ url, active: true });
-        return { ok: true };
+        await saveState(state);
       }
+      const url = browser.runtime.getURL('src/player/player.html');
+      // Reuse an already-open full queue tab if present (avoids duplicate queue tabs)
+      try {
+        const openTabs = await browser.tabs.query({});
+        const existingPlayer = (openTabs || []).find((t) => isPlayerPageUrl(t.url || ''));
+        if (existingPlayer && Number.isInteger(existingPlayer.id)) {
+          await browser.tabs.update(existingPlayer.id, { active: true });
+          return { ok: true, focused: true };
+        }
+      } catch {
+        // Fall through to creating a new tab
+      }
+      await browser.tabs.create({ url, active: true });
+      return { ok: true };
+    }
 
-      case 'REPORT_PROGRESS': {
-        // Content scripts may only report progress from the active player tab.
-        if (fromContentScript && (senderTabId === null || senderTabId !== state.playerTabId)) {
-          return { ok: true, ignored: true };
-        }
-        const progress = message.progress && typeof message.progress === 'object' ? message.progress : {};
-        const current = getCurrentItem(state);
-        const reportUrl = typeof progress.url === 'string' ? progress.url : fromContentScript ? sender.url : '';
-        if (fromContentScript && !urlMatchesItem(current, reportUrl)) {
-          // The tab is showing something else (or the previous video is still unloading). Its
-          // position and title belong to that video, not to the queue's current item.
-          const detour = state.playback.detour;
-          if (detour && urlMatchesItem(detour, reportUrl)) {
-            const flipped = state.playback.isPlaying !== Boolean(progress.isPlaying);
-            state.playback = {
-              ...state.playback,
-              isPlaying: Boolean(progress.isPlaying),
-              currentTime: Number.isFinite(progress.currentTime) ? Math.max(0, progress.currentTime) : 0,
-              duration: Number.isFinite(progress.duration) ? Math.max(0, progress.duration) : 0,
-              updatedAt: Date.now(),
-            };
-            if (flipped) await browser.storage.local.set({ [STORAGE_KEY]: state });
-            broadcastProgress(state);
-          }
-          return { ok: true, ignored: true };
-        }
-        state.playback.detour = null;
-        if (progress.isPlaying === true) state.autoplayIntent = null;
-        const beforeMeta = current
-          ? `${current.title}\u0000${current.author}\u0000${current.thumbnail}`
-          : '';
-        const wasPlaying = state.playback.isPlaying;
-        updatePlaybackProgress(state, progress);
-        const afterMeta = current
-          ? `${current.title}\u0000${current.author}\u0000${current.thumbnail}`
-          : '';
-
-        // Persist progress periodically / on state transitions instead of every 3s tick.
-        const now = Date.now();
-        const persistKey = `${state.currentItemId}:${state.playback.isPlaying}`;
-        const shouldPersist =
-          beforeMeta !== afterMeta ||
-          progress.isPlaying !== wasPlaying ||
-          persistKey !== lastProgressPersistKey ||
-          now - lastProgressPersistAt >= 15000;
-        if (shouldPersist) {
-          await browser.storage.local.set({ [STORAGE_KEY]: state });
-          lastProgressPersistAt = now;
-          lastProgressPersistKey = persistKey;
-        }
-        if (beforeMeta !== afterMeta) {
-          broadcastState(state);
-        } else {
+    case 'REPORT_PROGRESS': {
+      // Content scripts may only report progress from the active player tab.
+      if (fromContentScript && (senderTabId === null || senderTabId !== state.playerTabId)) {
+        return { ok: true, ignored: true };
+      }
+      const progress = message.progress && typeof message.progress === 'object' ? message.progress : {};
+      const current = getCurrentItem(state);
+      const reportUrl = typeof progress.url === 'string' ? progress.url : fromContentScript ? sender.url : '';
+      if (fromContentScript && !urlMatchesItem(current, reportUrl)) {
+        // The tab is showing something else (or the previous video is still unloading). Its
+        // position and title belong to that video, not to the queue's current item.
+        const detour = state.playback.detour;
+        if (detour && urlMatchesItem(detour, reportUrl)) {
+          const flipped = state.playback.isPlaying !== Boolean(progress.isPlaying);
+          state.playback = {
+            ...state.playback,
+            isPlaying: Boolean(progress.isPlaying),
+            currentTime: Number.isFinite(progress.currentTime) ? Math.max(0, progress.currentTime) : 0,
+            duration: Number.isFinite(progress.duration) ? Math.max(0, progress.duration) : 0,
+            updatedAt: Date.now(),
+          };
+          if (flipped) await persistState(state);
           broadcastProgress(state);
         }
-        return { ok: true };
+        return { ok: true, ignored: true };
       }
+      state.playback.detour = null;
+      if (progress.isPlaying === true) state.autoplayIntent = null;
+      const beforeMeta = current
+        ? `${current.title}\u0000${current.author}\u0000${current.thumbnail}`
+        : '';
+      const wasPlaying = state.playback.isPlaying;
+      updatePlaybackProgress(state, progress);
+      const afterMeta = current
+        ? `${current.title}\u0000${current.author}\u0000${current.thumbnail}`
+        : '';
 
-      case 'SET_PLAYBACK_RATE': {
-        const rate = Number(message.rate);
-        if (!Number.isFinite(rate)) return { ok: false, error: 'Invalid playback rate' };
-        const clamped = Math.round(Math.min(4, Math.max(0.5, rate)) * 100) / 100;
-        state.settings.playbackRate = clamped;
-        if (Number.isInteger(state.playerTabId)) {
-          await sendCommandToPlayerTab(state.playerTabId, {
-            type: 'NEXTQUEUE_CONTROL',
-            action: 'setRate',
-            value: clamped,
-          });
-        }
-        await saveState(state);
-        return { ok: true, playbackRate: clamped, state };
+      // Persist progress periodically / on state transitions instead of every 3s tick.
+      const now = Date.now();
+      const persistKey = `${state.currentItemId}:${state.playback.isPlaying}`;
+      const shouldPersist =
+        beforeMeta !== afterMeta ||
+        progress.isPlaying !== wasPlaying ||
+        persistKey !== lastProgressPersistKey ||
+        now - lastProgressPersistAt >= 15000;
+      if (shouldPersist) {
+        await persistState(state);
+        lastProgressPersistAt = now;
+        lastProgressPersistKey = persistKey;
       }
-
-      case 'CYCLE_REPEAT': {
-        const mode = cycleRepeatMode(state);
-        await saveState(state);
-        return { ok: true, repeatMode: mode, state };
+      if (beforeMeta !== afterMeta) {
+        broadcastState(shownState(state));
+      } else {
+        broadcastProgress(state);
       }
-
-      case 'TOGGLE_SHUFFLE': {
-        toggleShuffle(state);
-        await saveState(state);
-        return { ok: true, shuffle: state.shuffle, state };
-      }
-
-      case 'CLEAR_PLAYED': {
-        const count = clearPlayed(state);
-        await saveState(state);
-        return { ok: true, count, state };
-      }
-
-      case 'CLEAR_QUEUE': {
-        clearQueue(state);
-        if (Number.isInteger(state.playerTabId)) {
-          await sendCommandToPlayerTab(state.playerTabId, {
-            type: 'NEXTQUEUE_CONTROL',
-            action: 'pause',
-          });
-        }
-        await saveState(state);
-        return { ok: true, state };
-      }
-
-      case 'CREATE_PLAYLIST': {
-        const pl = createPlaylist(state, message.name);
-        if (!pl) return { ok: false, error: 'Playlist name required' };
-        await saveState(state);
-        return { ok: true, playlist: pl, state };
-      }
-
-      case 'DELETE_PLAYLIST': {
-        const ok = deletePlaylist(state, message.playlistId);
-        if (ok) await saveState(state);
-        return { ok, state };
-      }
-
-      case 'SWITCH_PLAYLIST': {
-        const ok = switchPlaylist(state, message.playlistId);
-        if (ok) await saveState(state);
-        return { ok, state };
-      }
-
-      case 'SET_SLEEP_TIMER': {
-        await configureSleepTimer(state, { mode: message.mode, minutes: message.minutes });
-        await saveState(state);
-        return { ok: true, sleepTimer: state.sleepTimer, state };
-      }
-
-      case 'UPDATE_SETTINGS': {
-        updateSettings(state, message.patch || {});
-        if (
-          message.patch?.playbackRate !== undefined &&
-          Number.isInteger(state.playerTabId)
-        ) {
-          await sendCommandToPlayerTab(state.playerTabId, {
-            type: 'NEXTQUEUE_CONTROL',
-            action: 'setRate',
-            value: state.settings.playbackRate,
-          });
-        }
-        await saveState(state);
-        return { ok: true, settings: state.settings, state };
-      }
-
-      case 'IMPORT_STATE': {
-        if (!message.data || typeof message.data !== 'object') {
-          return { ok: false, error: 'Invalid backup data' };
-        }
-        const imported = hydrateState({
-          ...message.data,
-          playerTabId: state.playerTabId,
-        });
-        await saveState(imported);
-        return { ok: true, state: imported };
-      }
-
-      case 'CLEAR_HISTORY': {
-        state.history = [];
-        await saveState(state);
-        return { ok: true, state };
-      }
-
-      default:
-        return { ok: false, error: `Unknown message type: ${message.type}` };
+      return { ok: true };
     }
-  });
-});
+
+    case 'SET_PLAYBACK_RATE': {
+      const rate = Number(message.rate);
+      if (!Number.isFinite(rate)) return { ok: false, error: 'Invalid playback rate' };
+      const clamped = Math.round(Math.min(4, Math.max(0.5, rate)) * 100) / 100;
+      state.settings.playbackRate = clamped;
+      if (Number.isInteger(state.playerTabId)) {
+        await sendCommandToPlayerTab(state.playerTabId, {
+          type: 'NEXTQUEUE_CONTROL',
+          action: 'setRate',
+          value: clamped,
+        });
+      }
+      await saveState(state);
+      return { ok: true, playbackRate: clamped, state };
+    }
+
+    case 'CYCLE_REPEAT': {
+      const mode = cycleRepeatMode(state);
+      await saveState(state);
+      return { ok: true, repeatMode: mode, state };
+    }
+
+    case 'TOGGLE_SHUFFLE': {
+      toggleShuffle(state);
+      await saveState(state);
+      return { ok: true, shuffle: state.shuffle, state };
+    }
+
+    case 'CLEAR_PLAYED': {
+      const count = clearPlayed(state);
+      await saveState(state);
+      return { ok: true, count, state };
+    }
+
+    case 'CLEAR_QUEUE': {
+      clearQueue(state);
+      if (Number.isInteger(state.playerTabId)) {
+        await sendCommandToPlayerTab(state.playerTabId, {
+          type: 'NEXTQUEUE_CONTROL',
+          action: 'pause',
+        });
+      }
+      await saveState(state);
+      return { ok: true, state };
+    }
+
+    case 'CREATE_PLAYLIST': {
+      const pl = createPlaylist(state, message.name);
+      if (!pl) return { ok: false, error: 'Playlist name required' };
+      await saveState(state);
+      return { ok: true, playlist: pl, state };
+    }
+
+    case 'DELETE_PLAYLIST': {
+      switchLane(state, 'videos'); // playlists live on that side
+      const ok = deletePlaylist(state, message.playlistId);
+      if (ok) await saveState(state);
+      return { ok, state };
+    }
+
+    case 'SWITCH_PLAYLIST': {
+      const ok = switchPlaylist(state, message.playlistId);
+      if (ok) {
+        state.shownLane = state.lane;
+        await saveState(state);
+      }
+      return { ok, state };
+    }
+
+    // The Videos / Reels switch. Only changes what is on show; whatever plays keeps playing.
+    case 'SHOW_LANE': {
+      state.shownLane = lane;
+      await saveState(state);
+      return { ok: true, state };
+    }
+
+    case 'SET_SLEEP_TIMER': {
+      await configureSleepTimer(state, { mode: message.mode, minutes: message.minutes });
+      await saveState(state);
+      return { ok: true, sleepTimer: state.sleepTimer, state };
+    }
+
+    case 'UPDATE_SETTINGS': {
+      updateSettings(state, message.patch || {});
+      if (
+        message.patch?.playbackRate !== undefined &&
+        Number.isInteger(state.playerTabId)
+      ) {
+        await sendCommandToPlayerTab(state.playerTabId, {
+          type: 'NEXTQUEUE_CONTROL',
+          action: 'setRate',
+          value: state.settings.playbackRate,
+        });
+      }
+      await saveState(state);
+      return { ok: true, settings: state.settings, state };
+    }
+
+    case 'IMPORT_STATE': {
+      if (!message.data || typeof message.data !== 'object') {
+        return { ok: false, error: 'Invalid backup data' };
+      }
+      const imported = hydrateState(message.data);
+      // Tab numbers in a backup mean nothing here; the ones we play in stay ours.
+      for (const l of LANES) {
+        switchLane(state, l);
+        switchLane(imported, l);
+        imported.playerTabId = state.playerTabId;
+      }
+      await saveState(imported);
+      return { ok: true, state: imported };
+    }
+
+    case 'CLEAR_HISTORY': {
+      state.history = [];
+      await saveState(state);
+      return { ok: true, state };
+    }
+
+    default:
+      return { ok: false, error: `Unknown message type: ${message.type}` };
+  }
+}

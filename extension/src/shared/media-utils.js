@@ -109,6 +109,25 @@ export function extractReel(rawUrl) {
 }
 
 /**
+ * Which of the two queues a page or item belongs to. Instagram and Facebook are 'reels'; everything
+ * else, YouTube Shorts included, is 'videos'. The two never play into each other. Facebook's own
+ * pages for long videos (/watch, /someone/videos/...) count as videos.
+ */
+export function laneForUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'reels';
+    if (host === 'facebook.com' || host.endsWith('.facebook.com')) {
+      return /^\/(?:watch|[^/]+\/videos)(?:\/|$)/.test(u.pathname) ? 'videos' : 'reels';
+    }
+  } catch {
+    // Not a web address
+  }
+  return 'videos';
+}
+
+/**
  * Determine whether a URL points directly to an audio or video file.
  */
 export function classifyDirectMediaUrl(rawUrl) {
@@ -326,10 +345,14 @@ export function createQueueItem(input = {}) {
   const rawId = typeof input.id === 'string' ? input.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, MAX_ID_LENGTH) : '';
   const id = rawId.length >= 4 ? rawId : `nq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
+  // The address of a video or reel is a code that says nothing, so it is no use as a title.
+  const site = extractReel(url)?.site;
+  const nameless = extractYouTubeId(url)
+    ? 'YouTube video'
+    : site && (site === 'instagram' ? 'Instagram reel' : 'Facebook reel');
+  const givenTitle = clampString(input.title, MAX_TITLE_LENGTH);
   const title = (
-    clampString(input.title, MAX_TITLE_LENGTH).trim() || !extractYouTubeId(url)
-      ? cleanMediaTitle(clampString(input.title, MAX_TITLE_LENGTH), url)
-      : 'YouTube video'
+    nameless && !givenTitle.trim() ? nameless : cleanMediaTitle(givenTitle, url)
   ).slice(0, MAX_TITLE_LENGTH);
   const author = (clampString(input.author, MAX_AUTHOR_LENGTH).trim() || getDomainLabel(url)).slice(0, MAX_AUTHOR_LENGTH);
 

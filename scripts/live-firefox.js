@@ -110,8 +110,9 @@ for (const { name, mobile, width, height, dark } of [
       await tab.clickShadow(SHORT, '#nq-add');
       await sleep(600);
       const { state } = await send({ type: 'GET_STATE' });
-      const added = state.playlists[0].items.at(-1);
-      check(`${name}: queued from ${site}`, /\/reels?\/[\w-]{8,}|watch\?v=/.test(added.url) && added.title.length > 3, `${added.url} "${added.title}"`);
+      // Shorts belong to Videos (the first list), Instagram and Facebook to Reels (the second).
+      const added = state.playlists[site === 'shorts' ? 0 : 1].items.at(-1);
+      check(`${name}: queued from ${site}`, /\/reels?\/[\w-]{8,}|watch\?v=/.test(added?.url) && added.title.length > 3, `${added?.url} "${added?.title}"`);
       await shot(site);
     }
   } catch (e) {

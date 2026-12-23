@@ -1,6 +1,6 @@
 {
   "name": "speedqueue",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "Universal Play Next media queue, YouTube-style Up Next autoplay, background playback, and one-tap 2x-4x speed control for web browsers.",
   "repository": {
     "type": "git",
@@ -10,7 +10,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/media-utils.test.js tests/queue-store.test.js tests/queue-scenarios.test.js tests/background-security.test.js",
+    "test": "node --test tests/media-utils.test.js tests/queue-store.test.js tests/queue-scenarios.test.js tests/lanes.test.js tests/background-security.test.js",
     "test:e2e": "node --test tests/e2e.test.js",
     "test:firefox": "node --test --test-concurrency=1 tests/firefox/queue.test.js tests/firefox/controls.test.js",
     "test:firefox:install": "node scripts/install-test-firefox.js",

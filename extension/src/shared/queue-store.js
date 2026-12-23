@@ -4,14 +4,26 @@
  * and seamlessly persisted to browser.storage.local in MV3.
  */
 
-import { canonicalizeUrl, createQueueItem, extractReel, extractYouTubeId } from './media-utils.js';
+import {
+  canonicalizeUrl,
+  createQueueItem,
+  extractReel,
+  extractYouTubeId,
+  laneForUrl,
+} from './media-utils.js';
 
 export const STATE_VERSION = 1;
 export const DEFAULT_PLAYLIST_ID = 'up_next';
+export const REELS_PLAYLIST_ID = 'reels';
+/**
+ * Two queues that never mix: 'videos' (everything, YouTube Shorts included) and 'reels' (Instagram
+ * and Facebook). Each has its own place, player tab, speed, repeat and shuffle.
+ */
+export const LANES = Object.freeze(['videos', 'reels']);
 export const STORAGE_KEY = 'speedqueue_state_v1';
 export const LEGACY_STORAGE_KEY = 'nextqueue_state_v1';
 export const MAX_HISTORY_ITEMS = 60;
-export const MAX_PLAYLISTS = 25;
+export const MAX_PLAYLISTS = 26; // the two built-in queues included
 export const MAX_ITEMS_PER_PLAYLIST = 500;
 
 const MAX_NAME_LENGTH = 60;
@@ -48,18 +60,21 @@ export const DEFAULT_SETTINGS = Object.freeze({
   disabledDomains: [],
 });
 
-export function createInitialState() {
+function emptyPlayback() {
   return {
-    version: STATE_VERSION,
-    activePlaylistId: DEFAULT_PLAYLIST_ID,
-    playlists: [
-      {
-        id: DEFAULT_PLAYLIST_ID,
-        name: 'Queue',
-        createdAt: Date.now(),
-        items: [],
-      },
-    ],
+    isPlaying: false,
+    currentTime: 0,
+    duration: 0,
+    updatedAt: 0,
+    // Set while the player tab is showing something that is not in the queue
+    detour: null, // { url, title, author, thumbnail }
+  };
+}
+
+/** Everything one lane keeps to itself. (Its speed too: that one lives in settings.playbackRate.) */
+function createLane(playlistId) {
+  return {
+    activePlaylistId: playlistId,
     currentIndex: -1,
     currentItemId: null,
     repeatMode: 'off', // 'off' | 'all' | 'one'
@@ -71,14 +86,23 @@ export function createInitialState() {
     playerTabId: null,
     // Set when we navigate a tab to an item, cleared once it is really playing.
     autoplayIntent: null, // { itemId, at }
-    playback: {
-      isPlaying: false,
-      currentTime: 0,
-      duration: 0,
-      updatedAt: 0,
-      // Set while the player tab is showing something that is not in the queue
-      detour: null, // { url, title, author, thumbnail }
-    },
+    playback: emptyPlayback(),
+  };
+}
+const LANE_KEYS = Object.freeze(Object.keys(createLane('')));
+
+export function createInitialState() {
+  const builtIn = (id, name) => ({ id, name, createdAt: Date.now(), items: [] });
+  return {
+    version: STATE_VERSION,
+    // The lane whose values sit directly on this object, so all code below just works on "the
+    // queue". The other lane's values wait in `parked`. See switchLane().
+    lane: 'videos',
+    // The lane the queue page and popup show. Saved state always has lane === shownLane.
+    shownLane: 'videos',
+    ...createLane(DEFAULT_PLAYLIST_ID),
+    parked: { ...createLane(REELS_PLAYLIST_ID), playbackRate: 1.0 },
+    playlists: [builtIn(DEFAULT_PLAYLIST_ID, 'Videos'), builtIn(REELS_PLAYLIST_ID, 'Reels')],
     sleepTimer: {
       mode: 'off', // 'off' | 'end_of_track' | 'duration'
       endsAt: 0,
@@ -86,6 +110,44 @@ export function createInitialState() {
     history: [],
     settings: { ...DEFAULT_SETTINGS, disabledDomains: [] },
   };
+}
+
+/** Work on the other lane from here on. Items are shared; everything a lane owns is swapped. */
+export function switchLane(state, lane) {
+  if (!LANES.includes(lane) || state.lane === lane) return state;
+  const incoming = state.parked;
+  state.parked = { playbackRate: state.settings.playbackRate };
+  for (const key of LANE_KEYS) {
+    state.parked[key] = state[key];
+    state[key] = incoming[key];
+  }
+  state.settings = { ...state.settings, playbackRate: incoming.playbackRate };
+  state.lane = lane;
+  return state;
+}
+
+/** The state as seen from a lane, for reading only. */
+export function laneView(state, lane) {
+  return state.lane === lane ? state : switchLane({ ...state }, lane);
+}
+
+/** The queues themselves, as opposed to playlists the user made. */
+function isMainQueue(pl) {
+  return pl.id === DEFAULT_PLAYLIST_ID || pl.id === REELS_PLAYLIST_ID;
+}
+
+/** May this item play in the current lane? Only a playlist the user made can hold both kinds. */
+function fitsLane(state, pl, item) {
+  return isMainQueue(pl) || laneForUrl(item.url) === state.lane;
+}
+
+/** First item from a position on that may play in this lane, or -1. */
+export function findPlayable(state, from = 0, step = 1) {
+  const pl = getActivePlaylist(state);
+  for (let i = from; i >= 0 && i < pl.items.length; i += step) {
+    if (fitsLane(state, pl, pl.items[i])) return i;
+  }
+  return -1;
 }
 
 function sanitizeDomainList(list) {
@@ -101,6 +163,11 @@ function sanitizeDomainList(list) {
   return out;
 }
 
+function sanitizeRate(value) {
+  const rate = Number(value);
+  return Number.isFinite(rate) ? Math.round(Math.min(4, Math.max(0.5, rate)) * 100) / 100 : null;
+}
+
 function sanitizeSettings(baseSettings, patch) {
   const base = baseSettings && typeof baseSettings === 'object' ? baseSettings : DEFAULT_SETTINGS;
   const next = {
@@ -110,9 +177,7 @@ function sanitizeSettings(baseSettings, patch) {
   for (const key of BOOLEAN_SETTINGS) {
     if (typeof base[key] === 'boolean') next[key] = base[key];
   }
-  if (Number.isFinite(Number(base.playbackRate))) {
-    next.playbackRate = Math.round(Math.min(4, Math.max(0.5, Number(base.playbackRate))) * 100) / 100;
-  }
+  next.playbackRate = sanitizeRate(base.playbackRate) ?? next.playbackRate;
 
   if (CONTROLS_PLACEMENTS.includes(base.controlsPlacement)) {
     next.controlsPlacement = base.controlsPlacement;
@@ -123,10 +188,7 @@ function sanitizeSettings(baseSettings, patch) {
     if (typeof patch[key] === 'boolean') next[key] = patch[key];
   }
   if (patch.playbackRate !== undefined) {
-    const rate = Number(patch.playbackRate);
-    if (Number.isFinite(rate)) {
-      next.playbackRate = Math.round(Math.min(4, Math.max(0.5, rate)) * 100) / 100;
-    }
+    next.playbackRate = sanitizeRate(patch.playbackRate) ?? next.playbackRate;
   }
   if (CONTROLS_PLACEMENTS.includes(patch.controlsPlacement)) {
     next.controlsPlacement = patch.controlsPlacement;
@@ -169,6 +231,82 @@ function sanitizePlaylistId(rawId, seenIds) {
   return id;
 }
 
+function hydrateLane(raw, playlists, lane) {
+  const activePlaylistId =
+    lane === 'reels'
+      ? REELS_PLAYLIST_ID
+      : playlists.some((pl) => pl.id === raw.activePlaylistId && pl.id !== REELS_PLAYLIST_ID)
+        ? raw.activePlaylistId
+        : DEFAULT_PLAYLIST_ID;
+  const { items } = playlists.find((pl) => pl.id === activePlaylistId);
+  let currentIndex = Number.isInteger(raw.currentIndex) ? raw.currentIndex : -1;
+  if (raw.currentItemId) {
+    const foundIdx = items.findIndex((it) => it.id === raw.currentItemId);
+    if (foundIdx !== -1) currentIndex = foundIdx;
+  }
+  currentIndex = Math.max(-1, Math.min(currentIndex, items.length - 1));
+
+  return {
+    activePlaylistId,
+    currentIndex,
+    currentItemId: items[currentIndex]?.id ?? null,
+    repeatMode: ['off', 'all', 'one'].includes(raw.repeatMode) ? raw.repeatMode : 'off',
+    shuffle: Boolean(raw.shuffle),
+    shuffleSeed: Math.floor(toNonNegativeNumber(raw.shuffleSeed, 1, 0xffffffff)) || 1,
+    shufflePlayed: sanitizeIdList(raw.shufflePlayed),
+    forcedNext: sanitizeIdList(raw.forcedNext),
+    playerTabId: Number.isInteger(raw.playerTabId) && raw.playerTabId >= 0 ? raw.playerTabId : null,
+    autoplayIntent:
+      raw.autoplayIntent && typeof raw.autoplayIntent.itemId === 'string'
+        ? {
+            itemId: raw.autoplayIntent.itemId.slice(0, 80),
+            at: toNonNegativeNumber(raw.autoplayIntent.at, 0, 8.64e15),
+          }
+        : null,
+    playback: {
+      isPlaying: Boolean(raw.playback?.isPlaying),
+      currentTime: toNonNegativeNumber(raw.playback?.currentTime, 0, 24 * 60 * 60),
+      duration: toNonNegativeNumber(raw.playback?.duration, 0, 24 * 60 * 60),
+      updatedAt: toNonNegativeNumber(raw.playback?.updatedAt, 0, 8.64e15),
+      detour: sanitizeDetour(raw.playback?.detour),
+    },
+  };
+}
+
+/**
+ * Queues saved before 1.3 hold reels between the videos. Move them to the Reels queue, and keep
+ * the place in both: what was already played stays played.
+ */
+function moveReelsOut(playlists, videos, reels) {
+  const main = playlists.find((pl) => pl.id === DEFAULT_PLAYLIST_ID);
+  const target = playlists.find((pl) => pl.id === REELS_PLAYLIST_ID);
+  const isReel = (it) => laneForUrl(it.url) === 'reels';
+  if (!main.items.some(isReel)) return;
+
+  const isActive = videos.activePlaylistId === main.id;
+  const at = isActive ? videos.currentIndex : main.items.findIndex((it) => it.id === main.cursorId);
+  const played = main.items.slice(0, at + 1);
+  const lastVideo = played.filter((it) => !isReel(it)).at(-1)?.id ?? null;
+  const lastReel = played.filter(isReel).at(-1);
+
+  const known = new Set(target.items.map((it) => it.canonicalUrl));
+  target.items.push(...main.items.filter((it) => isReel(it) && !known.has(it.canonicalUrl)));
+  if (isActive && at >= 0 && isReel(main.items[at])) {
+    // A reel was up: its tab and position are not the Videos queue's any more.
+    Object.assign(videos, { playerTabId: null, autoplayIntent: null, playback: emptyPlayback() });
+  }
+  main.items = main.items.filter((it) => !isReel(it));
+  main.cursorId = lastVideo;
+  if (isActive) {
+    videos.currentItemId = lastVideo;
+    videos.currentIndex = main.items.findIndex((it) => it.id === lastVideo);
+  }
+  if (!reels.currentItemId && lastReel) {
+    reels.currentIndex = target.items.findIndex((it) => it.canonicalUrl === lastReel.canonicalUrl);
+    reels.currentItemId = target.items[reels.currentIndex].id;
+  }
+}
+
 export function hydrateState(raw) {
   const base = createInitialState();
   if (!raw || typeof raw !== 'object') return base;
@@ -198,29 +336,24 @@ export function hydrateState(raw) {
     });
   }
 
-  if (playlists.length === 0) {
-    playlists.push(...base.playlists);
-  }
-  if (!playlists.some((pl) => pl.id === DEFAULT_PLAYLIST_ID)) {
-    playlists.unshift(base.playlists[0]);
+  // The two built-in queues always exist, in front.
+  const builtIn = base.playlists.map((pl) => playlists.find((p) => p.id === pl.id) || pl);
+  if (builtIn[0].name === 'Queue') builtIn[0].name = 'Videos'; // its name before 1.3
+  const own = playlists.filter((pl) => !builtIn.includes(pl)).slice(0, MAX_PLAYLISTS - builtIn.length);
+  playlists.splice(0, playlists.length, ...builtIn, ...own);
+  // Nothing but reels in the Reels queue, whatever a backup file says.
+  const strays = builtIn[1].items.filter((it) => laneForUrl(it.url) !== 'reels');
+  if (strays.length > 0) {
+    builtIn[0].items.push(...strays);
+    builtIn[1].items = builtIn[1].items.filter((it) => !strays.includes(it));
   }
 
-  const activePlaylistId = playlists.some((pl) => pl.id === raw.activePlaylistId)
-    ? raw.activePlaylistId
-    : DEFAULT_PLAYLIST_ID;
-
-  const activePl = playlists.find((pl) => pl.id === activePlaylistId);
-  let currentIndex = Number.isInteger(raw.currentIndex) ? raw.currentIndex : -1;
-  if (raw.currentItemId) {
-    const foundIdx = activePl.items.findIndex((it) => it.id === raw.currentItemId);
-    if (foundIdx !== -1) currentIndex = foundIdx;
-  }
-  if (currentIndex >= activePl.items.length) {
-    currentIndex = activePl.items.length - 1;
-  }
-  if (currentIndex < -1) currentIndex = -1;
-
-  const currentItemId = currentIndex >= 0 && activePl.items[currentIndex] ? activePl.items[currentIndex].id : null;
+  const lane = LANES.includes(raw.lane) ? raw.lane : 'videos';
+  const rawParked = raw.parked && typeof raw.parked === 'object' ? raw.parked : {};
+  const inHand = hydrateLane(raw, playlists, lane);
+  const parked = hydrateLane(rawParked, playlists, LANES.find((l) => l !== lane));
+  if (lane === 'videos') moveReelsOut(playlists, inHand, parked);
+  else moveReelsOut(playlists, parked, inHand);
 
   const history = [];
   const rawHistory = Array.isArray(raw.history) ? raw.history.slice(0, MAX_HISTORY_ITEMS) : [];
@@ -232,34 +365,13 @@ export function hydrateState(raw) {
     if (history.length >= MAX_HISTORY_ITEMS) break;
   }
 
-  const playerTabId = Number.isInteger(raw.playerTabId) && raw.playerTabId >= 0 ? raw.playerTabId : null;
-
   return {
     version: STATE_VERSION,
-    activePlaylistId,
+    lane,
+    shownLane: lane,
+    ...inHand,
+    parked: { ...parked, playbackRate: sanitizeRate(rawParked.playbackRate) ?? 1.0 },
     playlists,
-    currentIndex,
-    currentItemId,
-    repeatMode: ['off', 'all', 'one'].includes(raw.repeatMode) ? raw.repeatMode : 'off',
-    shuffle: Boolean(raw.shuffle),
-    shuffleSeed: Math.floor(toNonNegativeNumber(raw.shuffleSeed, 1, 0xffffffff)) || 1,
-    shufflePlayed: sanitizeIdList(raw.shufflePlayed),
-    forcedNext: sanitizeIdList(raw.forcedNext),
-    playerTabId,
-    autoplayIntent:
-      raw.autoplayIntent && typeof raw.autoplayIntent.itemId === 'string'
-        ? {
-            itemId: raw.autoplayIntent.itemId.slice(0, 80),
-            at: toNonNegativeNumber(raw.autoplayIntent.at, 0, 8.64e15),
-          }
-        : null,
-    playback: {
-      isPlaying: Boolean(raw.playback?.isPlaying),
-      currentTime: toNonNegativeNumber(raw.playback?.currentTime, 0, 24 * 60 * 60),
-      duration: toNonNegativeNumber(raw.playback?.duration, 0, 24 * 60 * 60),
-      updatedAt: toNonNegativeNumber(raw.playback?.updatedAt, 0, 8.64e15),
-      detour: sanitizeDetour(raw.playback?.detour),
-    },
     sleepTimer: {
       mode: ['off', 'end_of_track', 'duration'].includes(raw.sleepTimer?.mode)
         ? raw.sleepTimer.mode
@@ -307,8 +419,7 @@ export function getRemainingCount(state) {
   if (!pl || pl.items.length === 0) return 0;
   // Number of items still upcoming (excludes the currently playing item).
   if (state.shuffle) return getShuffleCandidates(state, pl).length;
-  if (state.currentIndex < 0) return pl.items.length;
-  return Math.max(0, pl.items.length - state.currentIndex - 1);
+  return pl.items.slice(state.currentIndex + 1).filter((it) => fitsLane(state, pl, it)).length;
 }
 
 function syncCurrentPointers(state, preferredId = null) {
@@ -570,7 +681,7 @@ function getShuffleCandidates(state, pl) {
   if (state.currentItemId) played.add(state.currentItemId);
   return pl.items
     .map((item, index) => ({ item, index }))
-    .filter(({ item }) => !played.has(item.id))
+    .filter(({ item }) => !played.has(item.id) && fitsLane(state, pl, item))
     .sort((a, b) => shuffleRank(state.shuffleSeed, a.item.id) - shuffleRank(state.shuffleSeed, b.item.id));
 }
 
@@ -590,6 +701,7 @@ function pickNext(state, { auto = false, pageUrl = '' } = {}) {
   const items = pl.items;
   const current = getCurrentItem(state);
   const onPage = (item) => Boolean(pageUrl) && urlMatchesItem(item, pageUrl);
+  const skip = (item) => onPage(item) || !fitsLane(state, pl, item);
   const isDetour = Boolean(pageUrl) && Boolean(current) && !onPage(current);
 
   if (auto && state.repeatMode === 'one' && current && !isDetour) {
@@ -599,14 +711,14 @@ function pickNext(state, { auto = false, pageUrl = '' } = {}) {
   if (state.shuffle && items.length > 1) {
     for (const id of state.forcedNext) {
       const index = items.findIndex((it) => it.id === id);
-      if (index !== -1 && id !== state.currentItemId && !onPage(items[index])) return { index };
+      if (index !== -1 && id !== state.currentItemId && !skip(items[index])) return { index };
     }
     const next = getShuffleCandidates(state, pl).find(({ item }) => !onPage(item));
     if (next) return { index: next.index };
     if (state.repeatMode !== 'all') return null;
     const again = items
       .map((item, index) => ({ item, index }))
-      .filter(({ item }) => item.id !== state.currentItemId && !onPage(item))
+      .filter(({ item }) => item.id !== state.currentItemId && !skip(item))
       .sort(
         (a, b) =>
           shuffleRank(state.shuffleSeed + 1, a.item.id) - shuffleRank(state.shuffleSeed + 1, b.item.id),
@@ -615,17 +727,18 @@ function pickNext(state, { auto = false, pageUrl = '' } = {}) {
   }
 
   let base = state.currentIndex;
-  if (pl.id !== DEFAULT_PLAYLIST_ID && isDetour) {
+  if (!isMainQueue(pl) && isDetour) {
     // Named playlists keep their order, so watching one of their videos continues from there.
     const at = items.findIndex(onPage);
     if (at !== -1) base = at;
   }
   let index = base + 1;
-  while (index < items.length && onPage(items[index])) index += 1;
+  while (index < items.length && skip(items[index])) index += 1;
   if (index < items.length) return { index };
   if (state.repeatMode === 'all') {
-    const first = items.length > 1 && onPage(items[0]) ? 1 : 0;
-    return { index: first, wrapped: true };
+    const first = items.findIndex((it) => !skip(it));
+    const again = first === -1 ? findPlayable(state) : first; // the only one there is: play it again
+    return again === -1 ? null : { index: again, wrapped: true };
   }
   return null;
 }
@@ -634,7 +747,7 @@ function pickNext(state, { auto = false, pageUrl = '' } = {}) {
  * The user is watching rawUrl in the player tab without having started it from the queue
  * (tapped it in a feed, opened a link...). If it is queued, make it the current item.
  *
- * In the main Queue an item that is still waiting jumps to the front, so nothing before it gets
+ * In Videos and Reels an item that is still waiting jumps to the front, so nothing before it gets
  * skipped and it does not play a second time later. Named playlists keep their order.
  */
 export function alignToWatching(state, rawUrl) {
@@ -648,7 +761,7 @@ export function alignToWatching(state, rawUrl) {
   }
 
   let target = index;
-  if (pl.id === DEFAULT_PLAYLIST_ID && !state.shuffle) {
+  if (isMainQueue(pl) && !state.shuffle) {
     if (index < state.currentIndex) return false; // re-watching something already played
     const [item] = pl.items.splice(index, 1);
     target = state.currentIndex + 1;
@@ -721,9 +834,10 @@ export function advancePrev(state) {
       return startItem(state, index, { fromStart: true });
     }
   }
-  let prevIdx = state.currentIndex - 1;
-  if (prevIdx < 0) prevIdx = state.repeatMode === 'all' ? pl.items.length - 1 : 0;
-  return startItem(state, prevIdx, { fromStart: true });
+  let prevIdx = findPlayable(state, state.currentIndex - 1, -1);
+  if (prevIdx < 0 && state.repeatMode === 'all') prevIdx = findPlayable(state, pl.items.length - 1, -1);
+  if (prevIdx < 0) prevIdx = findPlayable(state);
+  return prevIdx < 0 ? null : startItem(state, prevIdx, { fromStart: true });
 }
 
 export function toggleShuffle(state) {
@@ -842,7 +956,7 @@ function activatePlaylist(state, pl) {
 }
 
 export function deletePlaylist(state, playlistId) {
-  if (playlistId === DEFAULT_PLAYLIST_ID) return false;
+  if (playlistId === DEFAULT_PLAYLIST_ID || playlistId === REELS_PLAYLIST_ID) return false;
   const idx = state.playlists.findIndex((p) => p.id === playlistId);
   if (idx === -1) return false;
   state.playlists.splice(idx, 1);
@@ -855,6 +969,7 @@ export function deletePlaylist(state, playlistId) {
 export function switchPlaylist(state, playlistId) {
   const pl = state.playlists.find((p) => p.id === playlistId);
   if (!pl) return false;
+  switchLane(state, playlistId === REELS_PLAYLIST_ID ? 'reels' : 'videos');
   if (state.activePlaylistId === playlistId) return true;
   getActivePlaylist(state).cursorId = state.currentItemId;
   activatePlaylist(state, pl);

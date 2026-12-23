@@ -25,6 +25,11 @@
     <main class="content">
       <!-- TAB: QUEUE -->
       <section id="tab-queue" class="tab-panel active" role="tabpanel" aria-label="Queue">
+        <!-- Two queues that never mix -->
+        <div class="lane-switch" role="group" aria-label="Queue to show">
+          <button id="lane-videos" type="button" aria-pressed="true">Videos <span class="lane-count"></span></button>
+          <button id="lane-reels" type="button" aria-pressed="false">Reels <span class="lane-count"></span></button>
+        </div>
         <div class="layout">
       <!-- Media Player Stage -->
       <section class="stage-card">
@@ -88,7 +93,7 @@
       <!-- Queue Management Panel -->
       <section class="queue-panel">
         <form id="add-url-form" class="add-form">
-          <input id="add-url-input" type="url" placeholder="Paste any YouTube, podcast, MP3, or video URL…" required />
+          <input id="add-url-input" type="url" placeholder="Paste any YouTube, podcast, MP3, or video URL…" data-reels-placeholder="Paste an Instagram or Facebook reel link…" required />
           <button type="button" id="btn-add-next" class="btn-primary">⏭ Play Next</button>
           <button type="submit" class="btn-secondary">+ Queue</button>
         </form>
@@ -101,9 +106,11 @@
           </div>
         </div>
 
+        <button id="btn-play-reels" type="button" class="btn-primary play-reels hidden">▶ Play reels</button>
         <ul id="queue-list" class="queue-list"></ul>
         <div id="queue-empty" class="empty hidden">
-          Your queue is empty. Paste a link above, tap <strong>+ Queue</strong> under a video, or tap <strong>+</strong> on video thumbnails.
+          <span data-lane="reels" class="hidden">No reels saved yet. Tap <strong>+</strong> on a reel while you scroll Instagram or Facebook, or open a reel and tap <strong>+ Queue</strong>.</span>
+          <span data-lane="videos">Your queue is empty. Paste a link above, tap <strong>+ Queue</strong> under a video, or tap <strong>+</strong> on video thumbnails.</span>
         </div>
           </section>
         </div>

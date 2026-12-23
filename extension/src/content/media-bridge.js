@@ -229,6 +229,15 @@
     return isShortsPage() || isReelsPage();
   }
 
+  /** Same as laneForUrl() === 'reels' in media-utils.js: this page belongs to the Reels queue. */
+  function isReelSite() {
+    if (isHostOrSubdomain(location.hostname, 'instagram.com')) return true;
+    return (
+      isHostOrSubdomain(location.hostname, 'facebook.com') &&
+      !/^\/(?:watch|[^/]+\/videos)(?:\/|$)/.test(location.pathname)
+    );
+  }
+
   /** The clip being watched: the one across the middle of the screen. The feed preloads others. */
   function findShortOnScreen() {
     const middle = window.innerHeight / 2;
@@ -282,9 +291,29 @@
     return location.href;
   }
 
+  const cleanText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+  /** The longest piece of writing in a post is what its author wrote about it. */
+  function findCaption(scope, heading, author) {
+    let caption = '';
+    for (const el of scope.querySelectorAll('[dir="auto"], h1')) {
+      const text = cleanText(el.textContent);
+      if (heading?.contains(el) || text === author || text.length <= caption.length) continue;
+      if (!/\p{L}{2}/u.test(text)) continue; // like counts, separators
+      if (el.querySelector('[aria-hidden="true"]')) continue; // the shortened copy, with "... more"
+      caption = text;
+    }
+    return caption;
+  }
+
+  function describeReel(author, caption) {
+    const short = caption.length > 120 ? `${caption.slice(0, 117).trimEnd()}…` : caption;
+    const site = isHostOrSubdomain(location.hostname, 'instagram.com') ? 'Instagram' : 'Facebook';
+    return { title: short || (author ? `Reel by ${author}` : `${site} reel`), author: author || site };
+  }
+
   /** Who posted the reel on screen and what they wrote. Page metadata does not follow swipes. */
   function getReelInfo(video) {
-    const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
     let author = '';
     let caption = '';
     for (const n of clipAncestors(video)) {
@@ -295,19 +324,106 @@
       if (!link && !heading) continue;
       author = link
         ? link.getAttribute('href').split('/')[1]
-        : clean(document.createTreeWalker(heading, NodeFilter.SHOW_TEXT).nextNode()?.data);
-      for (const el of n.querySelectorAll('[dir="auto"]')) {
-        const text = clean(el.textContent);
-        if (heading?.contains(el) || text === author || text.length <= caption.length) continue;
-        if (!/\p{L}{2}/u.test(text)) continue; // like counts, separators
-        if (el.querySelector('[aria-hidden="true"]')) continue; // the shortened copy, with "... more"
-        caption = text;
-      }
+        : cleanText(document.createTreeWalker(heading, NodeFilter.SHOW_TEXT).nextNode()?.data);
+      caption = findCaption(n, heading, author);
       break;
     }
-    if (caption.length > 120) caption = `${caption.slice(0, 117).trimEnd()}…`;
-    const site = isHostOrSubdomain(location.hostname, 'instagram.com') ? 'Instagram' : 'Facebook';
-    return { title: caption || (author ? `Reel by ${author}` : `${site} reel`), author: author || site };
+    return describeReel(author, caption);
+  }
+
+  // ---- Videos inside posts of the normal Instagram and Facebook feeds ----
+  const POST_SELECTOR = 'article, [role="article"], [aria-posinset], [data-pagelet^="FeedUnit_"]';
+
+  /** The post around a feed video; without a recognisable one, whatever is clearly its own. */
+  function findPost(clip) {
+    const post = clip.closest(POST_SELECTOR);
+    if (post) return post;
+    const limit = clip.getBoundingClientRect().height + 420;
+    let own = null;
+    for (const n of clipAncestors(clip)) {
+      if (n.getBoundingClientRect().height > limit) break;
+      own = n;
+    }
+    return own;
+  }
+
+  /**
+   * Address of the reel in a feed post, or null when in doubt: a missing button is better than
+   * one that saves somebody else's reel. (Comments and suggestions can link to other ones.)
+   */
+  function getFeedReelUrl(clip) {
+    const post = findPost(clip);
+    if (!post) return null;
+    const around = clip.closest('a[href]')?.href;
+    if (extractReel(around)) return canonicalizeLocalUrl(around); // the picture itself is the link
+    const onInstagram = isHostOrSubdomain(location.hostname, 'instagram.com');
+
+    if (!onInstagram) {
+      // Facebook writes the video's number on an element around it. The links in a post are
+      // placeholders until you point at them.
+      for (let n = clip; n; n = n === post ? null : n.parentElement) {
+        const id = n.dataset?.videoId;
+        if (/^\d{6,25}$/.test(id || '')) return `https://www.facebook.com/reel/${id}/`;
+      }
+    }
+
+    const idIn = (a) => {
+      try {
+        const u = new URL(a.getAttribute('href'), location.href);
+        if (u.searchParams.has('comment_id')) return null;
+        if (onInstagram) {
+          if (!isHostOrSubdomain(u.hostname, 'instagram.com')) return null;
+          // A post and a reel with the same code are the same thing.
+          return u.pathname.match(/^\/(?:[\w.]+\/)?(?:p|reels?)\/([\w-]{8,40})(?:\/|$)/)?.[1] || null;
+        }
+        if (!isHostOrSubdomain(u.hostname, 'facebook.com')) return null;
+        return (
+          u.pathname.match(/^\/(?:reels?|[^/]+\/videos(?:\/[^/]+)?)\/(\d{6,25})(?:\/|$)/)?.[1] ||
+          (/^\/watch\/?$/.test(u.pathname) && u.searchParams.get('v')?.match(/^\d{6,25}$/)?.[0]) ||
+          null
+        );
+      } catch {
+        return null;
+      }
+    };
+    const links = Array.from(post.querySelectorAll('a[href]')).filter(idIn);
+    const dated = links.find((a) => a.querySelector('time')); // the post's own link carries its date
+    const ids = new Set(links.map(idIn));
+    const id = dated ? idIn(dated) : ids.size === 1 ? [...ids][0] : null;
+    if (id) return `https://www.${onInstagram ? 'instagram' : 'facebook'}.com/reel/${id}/`;
+    if (ids.size > 1) return null;
+
+    if (onInstagram) {
+      const here = location.pathname.match(/^\/(?:[\w.]+\/)?p\/([\w-]{8,40})(?:\/|$)/)?.[1];
+      if (here && document.querySelectorAll('video').length === 1) return `https://www.instagram.com/reel/${here}/`;
+      const mark = post.querySelector('[data-instancekey^="id-vpuid-"]')?.dataset.instancekey;
+      const mediaId = mark?.match(/^id-vpuid-(?:POLARIS_)?(\d{15,20})[0-9a-f]{8}-/)?.[1];
+      if (mediaId) return `https://www.instagram.com/reel/${instagramCode(mediaId)}/`;
+    }
+    return null;
+  }
+
+  function getFeedReelInfo(clip) {
+    const post = findPost(clip);
+    const heading = post.querySelector('h2, h3, h4');
+    let author = '';
+    if (isHostOrSubdomain(location.hostname, 'instagram.com')) {
+      const profile = Array.from(post.querySelectorAll('a[href]')).find(
+        (a) => /^\/[\w.]+\/$/.test(a.getAttribute('href')) && cleanText(a.textContent),
+      );
+      author = profile ? profile.getAttribute('href').split('/')[1] : '';
+    } else if (heading) {
+      author = cleanText(document.createTreeWalker(heading, NodeFilter.SHOW_TEXT).nextNode()?.data);
+    }
+    const picture = Array.from(post.querySelectorAll('img')).find(
+      (i) => i.getBoundingClientRect().width >= 150 && /^https:/.test(i.currentSrc || i.src),
+    );
+    return {
+      ...describeReel(author, findCaption(post, heading, author)),
+      thumbnail: /^https:/.test(clip.poster || '') ? clip.poster : picture?.currentSrc || picture?.src || '',
+      duration: Number.isFinite(clip.duration) ? Math.floor(clip.duration) : 0,
+      mediaType: 'video',
+    };
   }
 
   function isMiniplayerOpen() {
@@ -330,13 +446,13 @@
    * Is this something the user chose to watch, so that the queue should continue after it?
    *
    * Everything else must never start the queue: muted previews that play while scrolling a feed
-   * (on mobile YouTube those run in the very same player as real videos), Shorts and reels, looping
-   * background clips, and short muted ads on news sites.
+   * (on mobile YouTube those run in the very same player as real videos), Shorts and reels, posts
+   * in the Instagram and Facebook feeds, looping background clips, and short muted ads on news sites.
    */
   function isDeliberateMedia(mediaEl) {
     if (!mediaEl) return false;
     if (isPlayerTab) return true;
-    if (isSwipeFeed()) return false;
+    if (isSwipeFeed() || isReelSite()) return false;
     if (isYouTubeHost(location.hostname)) return Boolean(extractYouTubeId(getMediaUrl()));
     if (mediaEl.loop || mediaEl.muted || mediaEl.volume === 0) return false;
     return Number.isFinite(mediaEl.duration) && mediaEl.duration >= 30;
@@ -1020,7 +1136,9 @@
       if (mediaEl.currentTime > 0.5 && (mediaEl.currentTime < 4 || loadedSinceLock) && !mediaEl.paused) {
         if (transitionLockUntil > Date.now()) transitionLockUntil = 0;
       }
-      if (mediaEl.paused || mediaEl.seeking || !Number.isFinite(mediaEl.duration) || mediaEl.duration < 10) {
+      // (Reels can be very short, and may repeat without ever reporting an end.)
+      const shortest = isReelSite() ? 1.5 : 10;
+      if (mediaEl.paused || mediaEl.seeking || !(mediaEl.duration >= shortest && mediaEl.duration < Infinity)) {
         return;
       }
       // Wall-clock seconds left: at 2× the last 6 seconds of video pass in 3.
@@ -1038,7 +1156,7 @@
 
       // Hijack Guard: jump to our queue before YouTube's built-in Up Next redirects.
       // IMPORTANT: Do NOT call mediaEl.pause() here — pausing drops Android's screen-off audio wake-lock!
-      if ((settings.hijackGuard || sleepAtEnd) && remaining <= 0.65) {
+      if ((settings.hijackGuard || sleepAtEnd || mediaEl.loop) && remaining <= 0.65) {
         triggerAdvanceToQueue(true);
       }
     };
@@ -1222,6 +1340,13 @@
         border-color: rgba(255, 255, 255, 0.72) !important;
         font-size: 22px !important;
       }
+      /* On feed videos: above the layers these sites put over the picture to catch taps */
+      .nq-feed-btn {
+        top: var(--nq-top, 8px) !important;
+        right: var(--nq-right, 8px) !important;
+        z-index: 2147483000 !important;
+        pointer-events: auto !important;
+      }
       .nq-thumb-btn:active {
         transform: scale(0.92) !important;
       }
@@ -1363,7 +1488,167 @@
     return { url, title, author, thumbnail };
   }
 
+  /** "Added to Reels: Dancing at home" */
+  function describeAdded(res, mode) {
+    const name = res.item?.title || 'video';
+    if (mode === 'next') return `Plays next: ${name}`;
+    const where = res.lane === 'reels' ? 'Reels' : '';
+    if (res.deduplicated) return `${where ? 'Already in Reels' : 'Already queued'}: ${name}`;
+    return `Added${where ? ' to Reels' : ''}: ${name}`;
+  }
+
+  /**
+   * The round + button. getItem() is asked at the moment of the tap, because these sites reuse the
+   * same elements for other videos while you scroll.
+   * Returns { btn, handle }; pass pointer and click events on btn to handle.
+   */
+  function createPlusButton(getItem, what) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nq-thumb-btn';
+    btn.title = 'Tap: Add to Queue • Hold: Play Next';
+    let holdTimer = null;
+    let triggeredHold = false;
+    const cancelHold = () => {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    };
+
+    const add = async (mode) => {
+      const item = getItem();
+      if (!item) return;
+      const type = mode === 'next' ? 'PLAY_NEXT' : 'ADD_TO_QUEUE';
+      const res = await browser.runtime.sendMessage({ type, item }).catch(() => null);
+      if (!res?.ok) {
+        showThumbnailToast('Could not add to queue');
+        return;
+      }
+      queuedCanonicalUrls.add(canonicalizeLocalUrl(item.url));
+      markPlusButton(btn, true, what);
+      showThumbnailToast(describeAdded(res, mode), mode === 'next' ? null : item);
+      refreshTabContext();
+    };
+
+    const handle = (e) => {
+      if (!e.isTrusted) return;
+      if (e.type === 'pointerdown') {
+        e.stopPropagation();
+        triggeredHold = false;
+        cancelHold();
+        holdTimer = setTimeout(() => {
+          triggeredHold = true;
+          add('next');
+        }, 420);
+      } else if (e.type === 'click') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelHold();
+        if (!triggeredHold) add('queue');
+        triggeredHold = false;
+      } else if (/^pointer(up|cancel|leave)$/.test(e.type)) {
+        cancelHold();
+      }
+    };
+    return { btn, handle };
+  }
+
+  function markPlusButton(btn, queued, what) {
+    btn.classList.toggle('nq-queued', queued);
+    const label = queued ? '✓' : '+';
+    if (btn.textContent !== label) btn.textContent = label;
+    const Name = what[0].toUpperCase() + what.slice(1);
+    btn.setAttribute('aria-label', queued ? `${Name} is in SpeedQueue` : `Add ${what} to SpeedQueue`);
+  }
+
+  // ---- + on reels in the normal Instagram and Facebook feeds ----
+  const feedButtons = new Map(); // clip -> { btn, handle }
+
+  // These sites listen for taps high up in the page. Ours are taken out before they get there, or
+  // a tap on + would also open the reel or pause it.
+  for (const type of [
+    'pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'click', 'dblclick',
+  ]) {
+    window.addEventListener(
+      type,
+      (e) => {
+        const btn = e.target?.closest?.('.nq-feed-btn');
+        if (!btn) return;
+        e.stopImmediatePropagation();
+        for (const b of feedButtons.values()) if (b.btn === btn) b.handle(e);
+      },
+      { capture: true, passive: false },
+    );
+  }
+
+  /**
+   * Top right corner of the picture, on the innermost element where the post's own layers do not
+   * cover it. Returns true once that is settled, false to look again when it is on screen.
+   */
+  function placeFeedButton(clip, btn) {
+    const post = findPost(clip);
+    const box = clip.getBoundingClientRect();
+    const putOn = (host) => {
+      const outer = host.getBoundingClientRect();
+      btn.style.setProperty('--nq-top', `${Math.round(box.top - outer.top + 8)}px`);
+      btn.style.setProperty('--nq-right', `${Math.round(outer.right - box.right + 8)}px`);
+      if (btn.parentElement !== host) host.appendChild(btn); // (moving it again would wake our observer)
+    };
+    let host = btn.isConnected ? btn.parentElement : clip.tagName === 'VIDEO' ? clip.parentElement : clip;
+    for (;;) {
+      const wasStatic = getComputedStyle(host).position === 'static';
+      if (wasStatic) host.style.position = 'relative';
+      putOn(host);
+      const r = btn.getBoundingClientRect();
+      if (r.top < 0 || r.bottom > window.innerHeight) return false;
+      const onTop = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (onTop === btn) return true;
+      if (!post.contains(onTop)) return false; // a dialog, or the site's top bar: it will go away
+      if (host === post || !post.contains(host.parentElement)) return true; // as good as it gets
+      if (wasStatic) host.style.position = '';
+      host = host.parentElement;
+    }
+  }
+
+  function scanFeedReels() {
+    const wanted = isReelSite() && !isSwipeFeed();
+    const clips = new Set();
+    if (wanted) {
+      for (const clip of document.querySelectorAll('video, [data-video-id]')) {
+        // Facebook shows a still in a [data-video-id] box until the video is near.
+        if (clip.tagName !== 'VIDEO' && clip.querySelector('video')) continue;
+        const r = clip.getBoundingClientRect();
+        if (r.width < 150 || r.height < 150) continue; // (music on a photo is a video 0 pixels high)
+        clips.add(clip);
+      }
+    }
+    for (const [clip, { btn }] of feedButtons) {
+      if (clips.has(clip) && btn.isConnected && findPost(clip)?.contains(btn)) continue;
+      btn.remove();
+      feedButtons.delete(clip);
+    }
+    for (const clip of clips) {
+      const url = getFeedReelUrl(clip);
+      let entry = feedButtons.get(clip);
+      if (!url) {
+        entry?.btn.remove();
+        feedButtons.delete(clip);
+        continue;
+      }
+      if (!entry) {
+        entry = createPlusButton(() => {
+          const live = getFeedReelUrl(clip);
+          return live && { url: live, ...getFeedReelInfo(clip) };
+        }, 'reel');
+        entry.btn.classList.add('nq-feed-btn');
+        feedButtons.set(clip, entry);
+      }
+      if (!entry.placed) entry.placed = placeFeedButton(clip, entry.btn);
+      markPlusButton(entry.btn, queuedCanonicalUrls.has(canonicalizeLocalUrl(url)), 'reel');
+    }
+  }
+
   function removeAllThumbnailButtons() {
+    feedButtons.clear();
     document.querySelectorAll('.nq-thumb-btn').forEach((b) => b.remove());
   }
 
@@ -1379,6 +1664,7 @@
     }
 
     ensureThumbStyles();
+    scanFeedReels();
 
     const anchors = document.querySelectorAll('a[href]');
     for (const anchor of anchors) {
@@ -1387,7 +1673,8 @@
 
       // Must contain an image or be a YouTube thumbnail anchor so we never clutter plain text links
       const img = anchor.querySelector('img');
-      if (!img) continue;
+      const isReelTile = isReelSite() && Boolean(extractReel(href)); // picture may be a background
+      if (!img && !isReelTile) continue;
 
       const container =
         anchor.closest(
@@ -1403,20 +1690,13 @@
       const existingBtn = container.querySelector(':scope > .nq-thumb-btn');
       if (existingBtn) {
         // Fast path for already-instrumented cards (avoids forced layout on every scan)
-        const alreadyQueued = queuedCanonicalUrls.has(canonical);
-        existingBtn.classList.toggle('nq-queued', alreadyQueued);
-        const label = alreadyQueued ? '✓' : '+';
-        if (existingBtn.textContent !== label) existingBtn.textContent = label;
-        existingBtn.setAttribute(
-          'aria-label',
-          alreadyQueued ? 'Video is in SpeedQueue' : 'Add video to SpeedQueue',
-        );
+        markPlusButton(existingBtn, queuedCanonicalUrls.has(canonical), 'video');
         continue;
       }
 
       // Skip tiny icons/avatars or active main video player container
       const rect = container.getBoundingClientRect();
-      if (rect.width < 95 || rect.height < 52) continue;
+      if (rect.width < 95 || rect.height < (img ? 52 : 120)) continue;
       if (container.querySelector('video')) continue;
 
       const computedPos = window.getComputedStyle(container).position;
@@ -1425,78 +1705,11 @@
       }
       container.classList.add('nq-thumb-container');
 
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'nq-thumb-btn';
-      const alreadyQueued = queuedCanonicalUrls.has(canonical);
-      if (alreadyQueued) btn.classList.add('nq-queued');
-      btn.textContent = alreadyQueued ? '✓' : '+';
-      btn.title = 'Tap: Add to Queue • Hold: Play Next';
-      btn.setAttribute('aria-label', 'Add video to SpeedQueue');
-
-      let holdTimer = null;
-      let triggeredHold = false;
-
-      const handleQueue = async (mode) => {
-        // Always read live href dynamically in case YouTube recycled this DOM card while scrolling!
-        const liveHref = anchor.getAttribute('href');
-        if (!liveHref) return;
-        const liveCanonical = canonicalizeLocalUrl(liveHref);
-        const meta = extractCardMetadata(anchor, container);
-        if (!meta) return;
-        const type = mode === 'next' ? 'PLAY_NEXT' : 'ADD_TO_QUEUE';
-        const res = await browser.runtime.sendMessage({ type, item: meta }).catch(() => null);
-        if (res?.ok) {
-          queuedCanonicalUrls.add(liveCanonical);
-          btn.classList.add('nq-queued');
-          btn.textContent = '✓';
-          if (mode === 'next') {
-            showThumbnailToast(`Plays next: ${res.item?.title || 'video'}`);
-          } else {
-            showThumbnailToast(
-              `${res.deduplicated ? 'Already queued' : 'Added'}: ${res.item?.title || 'video'}`,
-              meta,
-            );
-          }
-          refreshTabContext();
-        } else {
-          showThumbnailToast('Could not add to queue');
-        }
-      };
-
-      btn.addEventListener('pointerdown', (e) => {
-        if (!e.isTrusted) return;
-        e.stopPropagation();
-        triggeredHold = false;
-        holdTimer = setTimeout(() => {
-          triggeredHold = true;
-          handleQueue('next');
-        }, 420);
-      });
-
-      const cancelHold = () => {
-        if (holdTimer) {
-          clearTimeout(holdTimer);
-          holdTimer = null;
-        }
-      };
-
-      btn.addEventListener('pointerup', cancelHold);
-      btn.addEventListener('pointercancel', cancelHold);
-      btn.addEventListener('pointerleave', cancelHold);
-
-      btn.addEventListener('click', (e) => {
-        if (!e.isTrusted) return;
-        e.preventDefault();
-        e.stopPropagation();
-        cancelHold();
-        if (triggeredHold) {
-          triggeredHold = false;
-          return;
-        }
-        handleQueue('queue');
-      });
-
+      const { btn, handle } = createPlusButton(() => extractCardMetadata(anchor, container), 'video');
+      markPlusButton(btn, queuedCanonicalUrls.has(canonical), 'video');
+      for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'pointerleave', 'click']) {
+        btn.addEventListener(type, handle);
+      }
       container.appendChild(btn);
     }
   }
@@ -1594,7 +1807,8 @@
   /** Is this page itself something that can go in the queue (not just a home or search page)? */
   function isQueueablePage() {
     if (isYouTubeHost(location.hostname)) return Boolean(extractYouTubeId(location.href));
-    if (isReelsPage()) return Boolean(extractReel(getMediaUrl()));
+    // (On the Instagram and Facebook feeds each post has its own + instead.)
+    if (isReelSite()) return Boolean(extractReel(getMediaUrl()));
     return Boolean(findPrimaryMediaElement()) || isQueueableVideoLink(location.href);
   }
 
@@ -1804,8 +2018,7 @@
     if (res?.ok) {
       inQueue = true;
       queuedCanonicalUrls.add(canonicalizeLocalUrl(media.url));
-      const name = res.item?.title || 'this video';
-      showThumbnailToast(`${res.deduplicated ? 'Already queued' : 'Added'}: ${name}`);
+      showThumbnailToast(describeAdded(res));
       renderControls();
       setTimeout(() => refreshTabContext(), 300);
     } else {
@@ -2208,7 +2421,11 @@
     setText(refs.nextLabel, nextItem ? 'Up next' : '');
     setText(
       refs.nextTitle,
-      nextItem ? nextItem.title : remainingCount > 0 ? `Queue (${remainingCount})` : 'Open queue',
+      nextItem
+        ? nextItem.title
+        : remainingCount > 0
+          ? `${isReelSite() ? 'Reels' : 'Queue'} (${remainingCount})`
+          : 'Open queue',
     );
     refs.skip.hidden = !nextItem;
     setLabel(refs.queue, nextItem ? `Open queue. Up next: ${nextItem.title}` : 'Open queue');
@@ -2474,7 +2691,14 @@
       }, ms),
     );
   }
-  document.addEventListener('playing', () => followSwipe([0, 350, 1000]), true);
+  document.addEventListener(
+    'playing',
+    () => {
+      followSwipe([0, 350, 1000]);
+      if (isReelSite()) scheduleThumbnailScan(); // the next post in the feed has loaded its video
+    },
+    true,
+  );
   document.addEventListener('scroll', () => followSwipe([150, 600]), { capture: true, passive: true });
   window.addEventListener('resize', () => followSwipe([100]));
   document.addEventListener(

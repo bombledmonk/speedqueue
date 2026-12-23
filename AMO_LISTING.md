@@ -6,7 +6,7 @@ Everything you need to submit **SpeedQueue** publicly at https://addons.mozilla.
 
 ## 1. Upload Package
 Run `npm run build` and upload:
-- `dist/speedqueue_play_next_queue_speed_control-1.2.1.zip`
+- `dist/speedqueue_play_next_queue_speed_control-1.3.0.zip`
 
 **Source code question ("Do you need to submit source code?"):** Select **No** — all files inside `extension/` are plain, unminified JavaScript, HTML, and CSS with no bundler or code generator.
 
@@ -21,7 +21,7 @@ Run `npm run build` and upload:
 - **Name:** `SpeedQueue`
 - **Add-on URL slug:** `speedqueue`
 - **Summary (max 250 chars):**
-  > Queue videos, audio, and podcasts from any site into one Play Next playlist with YouTube-style Up Next autoplay, one-tap 2×–4× speed controls, and background playback.
+  > Queue videos, audio, and podcasts from any site into one Play Next queue, and reels into another, with YouTube-style Up Next autoplay, one-tap 2×–4× speed controls, and background playback.
 - **Categories:**
   - *Photos, Music & Videos*
   - *Tabs* (or *Other*)
@@ -38,7 +38,8 @@ Run `npm run build` and upload:
 >
 > **What it does:**
 > - **One-tap `+` on video thumbnails:** Tap `+` on video cards (YouTube feeds, search, related videos, Vimeo, etc.) to add them to your queue without opening them first. Hold `+` to insert as **Play Next**.
-> - **Mix any sites into one queue:** Combine YouTube, Vimeo, SoundCloud, Bandcamp, Twitch VODs, podcast pages, and direct `.mp3`/`.mp4`/`.webm` links in a single playlist.
+> - **Mix any sites into one queue:** Combine YouTube, Vimeo, SoundCloud, Bandcamp, Twitch VODs, podcast pages, and direct `.mp3`/`.mp4`/`.webm` links in a single queue.
+> - **Reels get their own queue:** Instagram and Facebook reels never lead into a full-length video. Save them with the small `+` in your feed and watch them later with **Play reels**.
 > - **YouTube-style "Up Next in 5s" autoplay:** Automatically plays the next item from *your* queue in the same tab (with an Ad Guard so YouTube ads don't trigger false skips).
 > - **One-tap `2×` speed & faster (`2.25×`–`4×`):** Tap `2×` under the video to toggle `1× ↔ 2×` instantly, or tap `+` to step up to `4×` — remembered across queued videos.
 > - **Shorts and reels:** One button above Like in YouTube Shorts, Instagram and Facebook reels opens speed, volume and + Queue for the clip on screen.

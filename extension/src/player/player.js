@@ -1,5 +1,17 @@
-import { classifyDirectMediaUrl, formatDuration, parseHttpUrl } from '../shared/media-utils.js';
-import { DEFAULT_PLAYLIST_ID, getActivePlaylist, getCurrentItem, peekNextItem } from '../shared/queue-store.js';
+import { classifyDirectMediaUrl, formatDuration, laneForUrl, parseHttpUrl } from '../shared/media-utils.js';
+import {
+  DEFAULT_PLAYLIST_ID,
+  getActivePlaylist,
+  getCurrentItem,
+  laneView,
+  peekNextItem,
+} from '../shared/queue-store.js';
+import {
+  describeAdded,
+  initLaneSwitch,
+  renderLaneSwitch,
+  videoPlaylists,
+} from '../shared/lane-switch.js';
 
 const RATES = [1.0, 1.5, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0];
 const FALLBACK_THUMB = '../../icons/icon-128.png';
@@ -8,7 +20,7 @@ let ownTabId = null;
 
 let currentState = null;
 let loadedDirectItemId = null;
-let activeMediaEl = null;
+let activeMediaEl = null; // the file playing in this page. Always from Videos, even while Reels is on show
 let isSeeking = false;
 let toastTimer = null;
 let lastProgressPush = 0;
@@ -104,6 +116,11 @@ function isSafeImageSrc(src) {
   return /^https:\/\//i.test(src);
 }
 
+/** The file playing here, if that is what the controls on show are about. */
+function shownMediaEl() {
+  return currentState?.lane === 'reels' ? null : activeMediaEl;
+}
+
 function setImgSafe(img, src) {
   img.referrerPolicy = 'no-referrer';
   img.loading = 'lazy';
@@ -131,8 +148,10 @@ function updateNativeMediaSession(item) {
     });
     navigator.mediaSession.setActionHandler('play', () => activeMediaEl?.play().catch(() => {}));
     navigator.mediaSession.setActionHandler('pause', () => activeMediaEl?.pause());
-    navigator.mediaSession.setActionHandler('previoustrack', () => sendMsg({ type: 'PREV_TRACK' }));
-    navigator.mediaSession.setActionHandler('nexttrack', () => sendMsg({ type: 'NEXT_TRACK', auto: false }));
+    navigator.mediaSession.setActionHandler('previoustrack', () => sendMsg({ type: 'PREV_TRACK', lane: 'videos' }));
+    navigator.mediaSession.setActionHandler('nexttrack', () =>
+      sendMsg({ type: 'NEXT_TRACK', auto: false, lane: 'videos' }),
+    );
     navigator.mediaSession.setActionHandler('seekbackward', () => {
       if (activeMediaEl) activeMediaEl.currentTime = Math.max(0, activeMediaEl.currentTime - 15);
     });
@@ -151,7 +170,7 @@ function updateNativeMediaSession(item) {
 
 function attachDirectListeners(mediaEl) {
   mediaEl.addEventListener('ended', () => {
-    sendMsg({ type: 'NEXT_TRACK', auto: true }).catch(() => {});
+    sendMsg({ type: 'NEXT_TRACK', auto: true, lane: 'videos' }).catch(() => {});
   });
   mediaEl.addEventListener('play', () => {
     el.autoplayBanner.classList.add('hidden');
@@ -178,6 +197,7 @@ function pushDirectProgress(force = false) {
   lastProgressPush = now;
   sendMsg({
     type: 'REPORT_PROGRESS',
+    lane: 'videos',
     progress: {
       currentTime: Number.isFinite(activeMediaEl.currentTime) ? activeMediaEl.currentTime : 0,
       duration: Number.isFinite(activeMediaEl.duration) ? activeMediaEl.duration : 0,
@@ -202,7 +222,8 @@ function getUpNextId(state) {
   return peekNextItem(state, url)?.id || null;
 }
 
-function loadDirectItemIfNeeded(state) {
+function loadDirectItemIfNeeded(shown) {
+  const state = laneView(shown, 'videos');
   const current = getCurrentItem(state);
   const directType = current ? classifyDirectMediaUrl(current.url) : null;
 
@@ -219,7 +240,7 @@ function loadDirectItemIfNeeded(state) {
     return;
   }
 
-  el.directStage.classList.remove('hidden');
+  el.directStage.classList.toggle('hidden', shown.lane === 'reels');
   if (loadedDirectItemId === current.id && activeMediaEl) {
     activeMediaEl.playbackRate = state.settings.playbackRate || 1.0;
     return;
@@ -270,14 +291,15 @@ function loadDirectItemIfNeeded(state) {
 function syncControlsUI() {
   if (!currentState) return;
   const current = getCurrentItem(currentState);
-  const curTime = activeMediaEl
-    ? activeMediaEl.currentTime || 0
+  const mediaEl = shownMediaEl();
+  const curTime = mediaEl
+    ? mediaEl.currentTime || 0
     : currentState.playback.currentTime || 0;
-  const dur = activeMediaEl
-    ? Number.isFinite(activeMediaEl.duration) ? activeMediaEl.duration : 0
+  const dur = mediaEl
+    ? Number.isFinite(mediaEl.duration) ? mediaEl.duration : 0
     : currentState.playback.duration || (currentState.playback.detour ? 0 : current?.duration) || 0;
-  const isPlaying = activeMediaEl
-    ? !activeMediaEl.paused && !activeMediaEl.ended
+  const isPlaying = mediaEl
+    ? !mediaEl.paused && !mediaEl.ended
     : Boolean(currentState.playback.isPlaying);
 
   if (!isSeeking) {
@@ -305,10 +327,11 @@ function switchNavTab(name) {
 function renderPlaylistsTab(state) {
   if (!el.playlistsList) return;
   el.playlistsList.textContent = '';
-  for (const pl of state.playlists) {
+  const { activePlaylistId } = laneView(state, 'videos');
+  for (const pl of videoPlaylists(state)) {
     const li = document.createElement('li');
     li.className = 'playlist-row';
-    if (pl.id === state.activePlaylistId) li.classList.add('active');
+    if (pl.id === activePlaylistId) li.classList.add('active');
 
     const info = document.createElement('div');
     info.className = 'meta';
@@ -318,7 +341,7 @@ function renderPlaylistsTab(state) {
     const sub = document.createElement('div');
     sub.className = 'sub';
     sub.textContent = `${pl.items.length} item${pl.items.length === 1 ? '' : 's'}${
-      pl.id === state.activePlaylistId ? ' • Active' : ''
+      pl.id === activePlaylistId ? ' • Active' : ''
     }`;
     info.append(title, sub);
 
@@ -409,7 +432,7 @@ function renderHistoryTab(state) {
       const res = await sendMsg({ type: 'PLAY_NEXT', item }).catch(() => null);
       if (res?.state) {
         render(res.state);
-        showToast('Queued to Play Next');
+        showToast(describeAdded(res, true));
       } else {
         showToast('Could not queue item');
       }
@@ -424,7 +447,7 @@ function renderHistoryTab(state) {
       const res = await sendMsg({ type: 'ADD_TO_QUEUE', item }).catch(() => null);
       if (res?.state) {
         render(res.state);
-        showToast('Added to Queue');
+        showToast(describeAdded(res));
       } else {
         showToast('Could not add item');
       }
@@ -462,8 +485,9 @@ function render(state) {
   loadDirectItemIfNeeded(state);
 
   // Playlists dropdown
+  renderLaneSwitch(state);
   el.playlistSelect.textContent = '';
-  for (const pl of state.playlists) {
+  for (const pl of videoPlaylists(state)) {
     const opt = document.createElement('option');
     opt.value = pl.id;
     opt.textContent = `${pl.name} (${pl.items.length})`;
@@ -475,7 +499,7 @@ function render(state) {
   const { item: current, inQueue } = getNowPlaying(state);
   const upNextId = getUpNextId(state);
   const pl = getActivePlaylist(state);
-  const showMediaTabButton = Boolean(state.playerTabId) && !activeMediaEl;
+  const showMediaTabButton = Boolean(state.playerTabId) && !shownMediaEl();
 
   if (el.btnMediaTabTop) {
     el.btnMediaTabTop.classList.toggle('hidden', !showMediaTabButton);
@@ -492,7 +516,10 @@ function render(state) {
   } else {
     setImgSafe(el.stageThumb, '');
     el.stageTitle.textContent = 'Nothing Playing';
-    el.stageAuthor.textContent = 'Add any video, audio, or podcast URL below';
+    el.stageAuthor.textContent =
+      state.lane === 'reels'
+        ? 'Saved reels play one after the other'
+        : 'Add any video, audio, or podcast URL below';
     el.btnJumpTab.classList.add('hidden');
   }
 
@@ -521,10 +548,12 @@ function render(state) {
     const main = document.createElement('div');
     main.className = 'queue-main';
     main.addEventListener('click', async () => {
-      const res = await sendMsg({ type: 'SELECT_ITEM', id: item.id, focusTab: false }).catch(() => null);
+      // A reel is for watching: go there. A video or podcast may just as well play behind this page.
+      const isReel = laneForUrl(item.url) === 'reels';
+      const res = await sendMsg({ type: 'SELECT_ITEM', id: item.id, focusTab: isReel }).catch(() => null);
       if (res?.state) {
         render(res.state);
-        if (!classifyDirectMediaUrl(item.url)) showToast('Playing in Media Tab');
+        if (!isReel && !classifyDirectMediaUrl(item.url)) showToast('Playing in Media Tab');
       } else {
         showToast('Could not play item');
       }
@@ -604,6 +633,8 @@ function render(state) {
 document.querySelectorAll('.nav-btn').forEach((btn) => {
   btn.addEventListener('click', () => switchNavTab(btn.dataset.tab));
 });
+
+initLaneSwitch(sendMsg, render, () => showToast('Could not do that'));
 
 el.playlistSelect.addEventListener('change', async () => {
   const res = await sendMsg({ type: 'SWITCH_PLAYLIST', playlistId: el.playlistSelect.value });
@@ -721,12 +752,14 @@ el.btnJumpTab.addEventListener('click', () => openMediaTab());
 if (el.btnMediaTabTop) el.btnMediaTabTop.addEventListener('click', () => openMediaTab());
 
 el.btnPlay.addEventListener('click', async () => {
-  if (activeMediaEl) {
-    if (activeMediaEl.paused) activeMediaEl.play().catch(() => {});
-    else activeMediaEl.pause();
+  const mediaEl = shownMediaEl();
+  if (mediaEl && !mediaEl.paused) {
+    mediaEl.pause();
     return;
   }
-  const res = await sendMsg({ type: 'PLAYER_CONTROL', action: 'toggle' });
+  // Start it right here, where the tap counts as permission. The message also pauses the reels.
+  if (mediaEl) mediaEl.play().catch(() => {});
+  const res = await sendMsg({ type: 'PLAYER_CONTROL', action: mediaEl ? 'play' : 'toggle' });
   if (res?.state) render(res.state);
 });
 
@@ -741,16 +774,18 @@ el.btnNext.addEventListener('click', async () => {
 });
 
 el.btnSeekBack.addEventListener('click', async () => {
-  if (activeMediaEl) {
-    activeMediaEl.currentTime = Math.max(0, activeMediaEl.currentTime - 15);
+  const mediaEl = shownMediaEl();
+  if (mediaEl) {
+    mediaEl.currentTime = Math.max(0, mediaEl.currentTime - 15);
     return;
   }
   await sendMsg({ type: 'PLAYER_CONTROL', action: 'seekBy', value: -15 });
 });
 
 el.btnSeekFwd.addEventListener('click', async () => {
-  if (activeMediaEl) {
-    activeMediaEl.currentTime = activeMediaEl.currentTime + 15;
+  const mediaEl = shownMediaEl();
+  if (mediaEl) {
+    mediaEl.currentTime += 15;
     return;
   }
   await sendMsg({ type: 'PLAYER_CONTROL', action: 'seekBy', value: 15 });
@@ -764,8 +799,9 @@ el.seekBar.addEventListener('input', () => {
 el.seekBar.addEventListener('change', async () => {
   const val = Number(el.seekBar.value);
   isSeeking = false;
-  if (activeMediaEl) {
-    activeMediaEl.currentTime = val;
+  const mediaEl = shownMediaEl();
+  if (mediaEl) {
+    mediaEl.currentTime = val;
     return;
   }
   await sendMsg({ type: 'PLAYER_CONTROL', action: 'seekTo', value: val });
@@ -791,7 +827,8 @@ el.btnRate.addEventListener('click', async () => {
   const cur = Number(currentState?.settings?.playbackRate || 1.0);
   const idx = RATES.findIndex((r) => Math.abs(r - cur) < 0.05);
   const next = RATES[(idx + 1) % RATES.length];
-  if (activeMediaEl) activeMediaEl.playbackRate = next;
+  const mediaEl = shownMediaEl();
+  if (mediaEl) mediaEl.playbackRate = next;
   const res = await sendMsg({ type: 'UPDATE_SETTINGS', patch: { playbackRate: next } });
   if (res?.state) {
     render(res.state);
@@ -837,7 +874,7 @@ async function handleAddUrl(mode) {
   if (res?.ok && res.state) {
     el.addUrlInput.value = '';
     render(res.state);
-    showToast(mode === 'next' ? 'Queued to Play Next!' : 'Added to Queue!');
+    showToast(describeAdded(res, mode === 'next'));
   } else {
     showToast('Could not add URL to queue');
   }
@@ -861,11 +898,12 @@ el.btnClearPlayed.addEventListener('click', async () => {
 });
 
 el.btnClearAll.addEventListener('click', async () => {
-  if (!window.confirm('Clear the entire queue? Playlists will be kept.')) return;
+  const isReels = currentState?.lane === 'reels';
+  if (!window.confirm(isReels ? 'Clear all saved reels?' : 'Clear the entire queue? Playlists will be kept.')) return;
   const res = await sendMsg({ type: 'CLEAR_QUEUE' }).catch(() => null);
   if (res?.state) {
     render(res.state);
-    showToast('Queue cleared');
+    showToast(isReels ? 'Reels cleared' : 'Queue cleared');
   } else {
     showToast('Could not clear queue');
   }
@@ -890,7 +928,12 @@ browser.runtime.onMessage.addListener((message) => {
   if (message?.type === 'NEXTQUEUE_STATE_UPDATED' && message.state) {
     render(message.state);
   }
-  if (message?.type === 'NEXTQUEUE_PROGRESS_UPDATED' && currentState && message.playback) {
+  // (Progress of the queue that is not on show is of no interest here.)
+  if (
+    message?.type === 'NEXTQUEUE_PROGRESS_UPDATED' &&
+    message.lane === currentState?.lane &&
+    message.playback
+  ) {
     currentState.playback = { ...currentState.playback, ...message.playback };
     const cur = getCurrentItem(currentState);
     if (cur && message.currentItemId === currentState.currentItemId) {

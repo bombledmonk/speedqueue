@@ -391,7 +391,7 @@ test('IMPORT_STATE sanitizes malicious URLs, thumbnails, settings, and oversized
   assert.equal(res.ok, true);
   const imported = res.state;
 
-  assert.ok(imported.playlists.length <= 25, 'Playlist count is capped');
+  assert.ok(imported.playlists.length <= 26, 'Playlist count is capped');
   assert.ok(imported.playlists[0].name.length <= 60, 'Playlist name is clamped');
   const urls = imported.playlists[0].items.map((it) => it.url);
   assert.equal(urls.length, 2, 'Only valid http(s) items survive import');

@@ -1,5 +1,23 @@
-import { formatDuration, parseHttpUrl } from '../shared/media-utils.js';
-import { DEFAULT_PLAYLIST_ID, getActivePlaylist, getCurrentItem, peekNextItem } from '../shared/queue-store.js';
+import {
+  extractReel,
+  formatDuration,
+  isKnownMediaUrl,
+  laneForUrl,
+  parseHttpUrl,
+} from '../shared/media-utils.js';
+import {
+  DEFAULT_PLAYLIST_ID,
+  getActivePlaylist,
+  getCurrentItem,
+  laneView,
+  peekNextItem,
+} from '../shared/queue-store.js';
+import {
+  describeAdded,
+  initLaneSwitch,
+  renderLaneSwitch,
+  videoPlaylists,
+} from '../shared/lane-switch.js';
 
 const RATES = [1.0, 1.5, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0];
 const FALLBACK_THUMB = '../../icons/icon-96.png';
@@ -111,8 +129,9 @@ function setImgSafe(imgEl, src) {
 // Renderers (DOM API only — zero innerHTML interpolation)
 // ============================================================================
 function renderPlaylistPicker(state) {
+  renderLaneSwitch(state);
   el.playlistSelect.textContent = '';
-  for (const pl of state.playlists) {
+  for (const pl of videoPlaylists(state)) {
     const opt = document.createElement('option');
     opt.value = pl.id;
     opt.textContent = `${pl.name} (${pl.items.length})`;
@@ -224,8 +243,10 @@ function renderQueueList(state) {
     const main = document.createElement('div');
     main.className = 'queue-main';
     main.addEventListener('click', async () => {
-      const res = await sendMsg({ type: 'SELECT_ITEM', id: item.id, focusTab: false });
+      const isReel = laneForUrl(item.url) === 'reels'; // for watching, so go there
+      const res = await sendMsg({ type: 'SELECT_ITEM', id: item.id, focusTab: isReel });
       if (res?.state) renderAll(res.state);
+      if (res?.ok && isReel) window.close();
     });
 
     const thumb = document.createElement('img');
@@ -300,10 +321,11 @@ function renderQueueList(state) {
 
 function renderPlaylistsTab(state) {
   el.playlistsList.textContent = '';
-  for (const pl of state.playlists) {
+  const { activePlaylistId } = laneView(state, 'videos');
+  for (const pl of videoPlaylists(state)) {
     const li = document.createElement('li');
     li.className = 'playlist-row';
-    if (pl.id === state.activePlaylistId) li.classList.add('active');
+    if (pl.id === activePlaylistId) li.classList.add('active');
 
     const info = document.createElement('div');
     const title = document.createElement('div');
@@ -311,7 +333,7 @@ function renderPlaylistsTab(state) {
     title.textContent = pl.name;
     const sub = document.createElement('div');
     sub.className = 'item-sub';
-    sub.textContent = `${pl.items.length} item${pl.items.length === 1 ? '' : 's'}${pl.id === state.activePlaylistId ? ' • Active' : ''}`;
+    sub.textContent = `${pl.items.length} item${pl.items.length === 1 ? '' : 's'}${pl.id === activePlaylistId ? ' • Active' : ''}`;
     info.append(title, sub);
 
     li.addEventListener('click', async () => {
@@ -399,7 +421,7 @@ function renderHistoryTab(state) {
       const res = await sendMsg({ type: 'PLAY_NEXT', item });
       if (res?.state) {
         renderAll(res.state);
-        showToast('Queued to Play Next');
+        showToast(describeAdded(res, true));
       } else {
         showToast('Could not queue item');
       }
@@ -414,7 +436,7 @@ function renderHistoryTab(state) {
       const res = await sendMsg({ type: 'ADD_TO_QUEUE', item });
       if (res?.state) {
         renderAll(res.state);
-        showToast('Added to Queue');
+        showToast(describeAdded(res));
       } else {
         showToast('Could not add item');
       }
@@ -470,6 +492,15 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
   btn.addEventListener('click', () => switchNavTab(btn.dataset.tab));
 });
 
+initLaneSwitch(
+  sendMsg,
+  (state, played) => {
+    renderAll(state);
+    if (played) window.close();
+  },
+  () => showToast('Could not do that'),
+);
+
 el.playlistSelect.addEventListener('change', async () => {
   const res = await sendMsg({ type: 'SWITCH_PLAYLIST', playlistId: el.playlistSelect.value });
   if (res?.state) renderAll(res.state);
@@ -517,7 +548,7 @@ async function submitPastedUrl(mode) {
     el.urlInput.value = '';
     el.urlForm.classList.add('hidden');
     renderAll(res.state);
-    showToast(mode === 'next' ? 'Playing Next!' : 'Added to Queue!');
+    showToast(describeAdded(res, mode === 'next'));
   } else {
     showToast('Could not add URL to queue');
   }
@@ -536,7 +567,7 @@ el.btnPagePlayNext.addEventListener('click', async () => {
   const res = await sendMsg({ type: 'PLAY_NEXT', item: activeTabMedia }).catch(() => null);
   if (res?.ok && res.state) {
     renderAll(res.state);
-    showToast('Queued to Play Next!');
+    showToast(describeAdded(res, true));
   } else {
     showToast('Could not queue current page');
   }
@@ -547,7 +578,7 @@ el.btnPageAddQueue.addEventListener('click', async () => {
   const res = await sendMsg({ type: 'ADD_TO_QUEUE', item: activeTabMedia }).catch(() => null);
   if (res?.ok && res.state) {
     renderAll(res.state);
-    showToast(res.deduplicated ? 'Already in Queue' : 'Added to Queue!');
+    showToast(describeAdded(res));
   } else {
     showToast('Could not queue current page');
   }
@@ -654,11 +685,12 @@ el.btnClearPlayed.addEventListener('click', async () => {
 });
 
 el.btnClearQueue.addEventListener('click', async () => {
-  if (!window.confirm('Clear the entire queue? Playlists will be kept.')) return;
+  const isReels = currentState?.lane === 'reels';
+  if (!window.confirm(isReels ? 'Clear all saved reels?' : 'Clear the entire queue? Playlists will be kept.')) return;
   const res = await sendMsg({ type: 'CLEAR_QUEUE' }).catch(() => null);
   if (res?.state) {
     renderAll(res.state);
-    showToast('Queue cleared');
+    showToast(isReels ? 'Reels cleared' : 'Queue cleared');
   } else {
     showToast('Could not clear queue');
   }
@@ -758,7 +790,11 @@ el.inputImportJson.addEventListener('change', async () => {
 browser.runtime.onMessage.addListener((message) => {
   if (message?.type === 'NEXTQUEUE_STATE_UPDATED' && message.state) {
     renderAll(message.state);
-  } else if (message?.type === 'NEXTQUEUE_PROGRESS_UPDATED' && currentState && message.playback) {
+  } else if (
+    message?.type === 'NEXTQUEUE_PROGRESS_UPDATED' &&
+    message.lane === currentState?.lane &&
+    message.playback
+  ) {
     // Lightweight progress tick: only refresh the Now Playing region (no list/image teardown)
     currentState.playback = { ...currentState.playback, ...message.playback };
     const cur = getCurrentItem(currentState);
@@ -785,12 +821,18 @@ async function boot() {
     // Ignore
   }
 
-  const [stateRes, tabRes] = await Promise.all([
-    sendMsg({ type: 'GET_STATE' }).catch(() => null),
-    sendMsg({ type: 'GET_ACTIVE_TAB_MEDIA' }).catch(() => null),
-  ]);
+  const tabRes = await sendMsg({ type: 'GET_ACTIVE_TAB_MEDIA' }).catch(() => null);
+  const pageUrl = tabRes?.media?.url || '';
+  const onReelSite = laneForUrl(pageUrl) === 'reels';
+  // Open on the queue for the site you are on.
+  const stateRes = await sendMsg(
+    onReelSite || isKnownMediaUrl(pageUrl)
+      ? { type: 'SHOW_LANE', lane: laneForUrl(pageUrl) }
+      : { type: 'GET_STATE' },
+  ).catch(() => null);
 
-  if (tabRes?.ok) {
+  // (A feed as a whole is nothing you can queue.)
+  if (tabRes?.ok && !(onReelSite && !extractReel(pageUrl))) {
     activeTabMedia = tabRes.media;
     activeTabId = tabRes.tabId;
   }

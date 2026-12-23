@@ -38,6 +38,7 @@
         id="url-input"
         type="url"
         placeholder="Paste YouTube, podcast, MP3, or video URL…"
+        data-reels-placeholder="Paste an Instagram or Facebook reel link…"
         autocomplete="off"
         required
       />
@@ -51,6 +52,12 @@
     <main class="content">
       <!-- TAB: QUEUE -->
       <section id="tab-queue" class="tab-panel active" role="tabpanel" aria-label="Queue">
+        <!-- Two queues that never mix -->
+        <div class="lane-switch" role="group" aria-label="Queue to show">
+          <button id="lane-videos" type="button" aria-pressed="true">Videos <span class="lane-count"></span></button>
+          <button id="lane-reels" type="button" aria-pressed="false">Reels <span class="lane-count"></span></button>
+        </div>
+
         <!-- Active Page Quick-Add Card -->
         <div id="current-page-card" class="card quick-add hidden">
           <div class="quick-add-meta">
@@ -71,7 +78,7 @@
         <!-- Now Playing Mini-Player -->
         <div id="now-playing-card" class="card now-playing">
           <div id="np-empty" class="np-empty">
-            Nothing queued yet. Tap <strong>+</strong> on a video thumbnail, use <strong>+ Queue</strong> under a video, or paste a URL above.
+            Nothing playing from this queue yet.
           </div>
           <div id="np-active" class="hidden">
             <div class="np-row">
@@ -123,9 +130,11 @@
             <button id="btn-clear-queue" class="text-btn danger">Clear All</button>
           </div>
         </div>
+        <button id="btn-play-reels" type="button" class="btn-primary play-reels hidden">▶ Play reels</button>
         <ul id="queue-list" class="queue-list"></ul>
         <div id="queue-empty" class="empty-state hidden">
-          Your queue is empty. Paste a link above, tap <strong>+ Queue</strong> under a video, or tap <strong>+</strong> on video thumbnails.
+          <span data-lane="reels" class="hidden">No reels saved yet. Tap <strong>+</strong> on a reel while you scroll Instagram or Facebook, or open a reel and tap <strong>+ Queue</strong>.</span>
+          <span data-lane="videos">Your queue is empty. Paste a link above, tap <strong>+ Queue</strong> under a video, or tap <strong>+</strong> on video thumbnails.</span>
         </div>
       </section>
 

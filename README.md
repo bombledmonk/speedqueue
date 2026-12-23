@@ -2,7 +2,7 @@
 
 A lightweight, cross-site **Play Next media queue** and **one-tap 2×–4× speed controller** for mobile and desktop web browsers.
 
-Queue videos, music, and podcasts from **any website** (YouTube, Vimeo, SoundCloud, Bandcamp, Twitch VODs, podcast pages, or direct `.mp3`/`.mp4`/`.m4a`/`.webm` links) into one unified playlist with continuous YouTube-style **Up Next** autoplay, screen-off background playback, and fast playback controls.
+Queue videos, music, and podcasts from **any website** (YouTube, Vimeo, SoundCloud, Bandcamp, Twitch VODs, podcast pages, or direct `.mp3`/`.mp4`/`.m4a`/`.webm` links) into one unified queue, and Instagram and Facebook reels into another, with continuous YouTube-style **Up Next** autoplay, screen-off background playback, and fast playback controls.
 
 > **Transparency / Origin Note:** SpeedQueue is an open-source project **vibe-coded with AI assistance** to solve a real everyday itch (getting a clean Brave Playlist–style queue + fast speed controls on mobile & desktop browsers). Everything is plain, unminified JavaScript you can read end-to-end, backed by automated unit and browser E2E tests — expect occasional quirks on fast-changing sites, and PRs/issues are very welcome!
 
@@ -29,15 +29,19 @@ Queue videos, music, and podcasts from **any website** (YouTube, Vimeo, SoundClo
 - **One-Tap `2×` Toggle & Faster Speed (`2.25×` → `4×`)**
   - Built into the page on YouTube (a slim row between the video and its title), or a small floating button on other sites: tap **`2×`** to toggle `1× ↔ 2×` instantly, or tap **`+`** to step through **`2.25× → 2.5× → 3× → 3.5× → 4×`**.
   - Resists sites that try to clamp speed back down and carries your speed into the next queued video.
+- **Two Queues That Never Mix: Videos and Reels**
+  - **Videos** holds YouTube videos and Shorts, podcasts and other sites, in the order you added them. **Reels** holds Instagram and Facebook reels. A reel is never followed by a full-length video, or the other way round; when a queue is empty, the site carries on as usual.
+  - Each queue keeps its own place and speed. Starting one pauses the other. Switch between them at the top of the queue page and popup, and tap **Play reels** to watch the ones you saved.
 - **Shorts and Reels (YouTube Shorts, Instagram, Facebook)**
+  - A small **`+`** on reels in the normal Instagram and Facebook feeds saves a reel for later while you keep scrolling.
   - One extra button on top of the Like / Comment / Share column opens speed, volume, and **+ Queue** for the clip on screen. It closes itself when you swipe.
-  - Queued Shorts and reels play once, then the queue moves on. Swiping through a feed never starts the queue.
+  - Queued Shorts and reels play once, then their queue moves on. Swiping through a feed never starts the queue.
 - **Volume Boost for One Quiet Video**
   - Tap **Boost** to raise the volume of the video you are watching, up to 400%, with a limiter so peaks do not distort. It applies to that video only: the next video and ads always play at normal volume.
   - On YouTube, a dot marks videos that were uploaded quieter than normal, and **Match normal** raises them by exactly the missing amount.
 - **A Queue That Follows What You Are Watching**
   - The queue continues in the tab where your video just ended, also when that tab is in the background. If something else is still playing in another tab, a video ending on the side leaves the queue alone.
-  - Feed previews, Shorts, reels, and muted or looping clips never start the queue.
+  - Feed previews, Shorts and reels you swipe through, and muted or looping clips never start the queue.
 - **Screen-Off & Background Playback + Lock-Screen Controls**
   - Prevents sites from pausing audio/video when switching tabs, switching apps, or locking your phone screen.
   - Bridges `navigator.mediaSession` (`nexttrack` / `previoustrack`) so lock-screen, notification, and Bluetooth media buttons skip through your SpeedQueue playlist.
@@ -67,7 +71,8 @@ extension/
 └── src/
     ├── shared/
     │   ├── media-utils.js        # URL canonicalization, YouTube ID, direct media helpers
-    │   └── queue-store.js        # Pure deterministic queue/playlist/settings state engine
+    │   ├── queue-store.js        # Pure deterministic queue/playlist/settings state engine
+    │   └── lane-switch.js        # The Videos / Reels switch shared by popup and queue page
     ├── background/
     │   └── background.js         # MV3 event page controller, Player Tab & multi-tab sync
     ├── content/
@@ -86,6 +91,7 @@ tests/
 ├── media-utils.test.js           # URL & metadata unit tests
 ├── queue-store.test.js           # Queue/playlist/repeat/sleep state machine unit tests
 ├── queue-scenarios.test.js       # What plays next in every tricky situation
+├── lanes.test.js                 # Videos and Reels stay apart; old queues are split on update
 ├── firefox/                      # Real Firefox: several tabs, real media, volume boost, on-page controls
 ├── background-security.test.js   # Message privilege separation, probing, import & player-tab lifecycle tests
 └── e2e.test.js                   # Playwright mobile-viewport E2E browser test suite

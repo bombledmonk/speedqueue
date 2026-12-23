@@ -206,8 +206,10 @@ const REELS = [
   { id: '4054978819499649998', code: 'DhGLcCMAmvO', author: 'anna.b', caption: 'Dancing at home' },
   { id: '4057684228199593981', code: 'DhPyk6Yirf9', author: 'zoo', caption: 'Baby giraffe hangs on' },
   { id: '4057684228199593982', code: 'DhPyk6Yirf-', author: 'plain', caption: '' },
+  { id: '4057684228199593983', code: 'DhPyk6Yirf_', author: 'blink', caption: 'Very short', seconds: 4 },
 ];
 export const reel = (n) => `https://www.instagram.com/reel/${REELS[n].code}/`;
+export const facebookReel = (n) => `https://www.facebook.com/reel/${REELS[n].id}/`;
 
 function instagramApp(reels) {
   const first = reels.findIndex((r) => location.pathname.includes(r.code));
@@ -223,6 +225,7 @@ function instagramApp(reels) {
     .join('');
   document.querySelectorAll('video').forEach((v, i) => {
     v.muted = true;
+    v.loop = Boolean(order[i].seconds); // some repeat by themselves and never report an end
     v.addEventListener('playing', () => app.log.at(-1) !== order[i].code && app.log.push(order[i].code));
     v.addEventListener('ended', () => {
       app.log.push(`${order[i].code} ended`);
@@ -257,6 +260,81 @@ const INSTAGRAM = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Insta
 </style></head><body><div id="feed"></div><div id="dialog" hidden>Log in</div>
 <script>(${installAudioTap})();(${instagramApp})(${JSON.stringify(REELS)});</script></body></html>`;
 
+/**
+ * The normal Instagram and Facebook feeds, signed in, with the things that make it hard to tell
+ * which reel a post holds: layers over the video, links in comments to other reels, addresses that
+ * are only filled in when you point at them, and posts that turn into other posts as you scroll.
+ */
+function feedApp({ site, reels }) {
+  window.app = { log: [], opened: [] };
+  const file = (r) => `https://scontent.cdninstagram.com/${r.code}.mp4`;
+  const video = (r) => `<video playsinline muted loop src="${file(r)}"></video>`;
+  const deep = (html, levels) => '<div>'.repeat(levels) + html + '</div>'.repeat(levels);
+  const layer = '<div class="layer"></div>';
+  const still = '<img alt="" width="360" height="300" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">';
+  const instagram = {
+    reel: (r) => `<article id="reel"><h2><a href="/${r.author}/">${r.author}</a></h2>
+      <div class="box">${deep(video(r), 4)}${layer}</div>
+      <a href="/${r.author}/reel/${r.code}/"><time>2h</time></a><span dir="auto">${r.caption}</span></article>`,
+    post: (r, other) => `<article id="post"><h2><a href="/${r.author}/">${r.author}</a></h2>
+      <div class="box">${deep(video(r), 4)}${layer}</div>
+      <a href="/p/${r.code}/"><time>3h</time></a><span dir="auto">${r.caption}</span>
+      <p>see <a href="/reel/${other.code}/">this one</a></p></article>`,
+    photo: () => `<article id="photo"><div class="box">${still}</div><a href="/p/Cphotophoto/"><time>4h</time></a></article>`,
+    unclear: (r, other) => `<article id="unclear"><div class="box">${video(r)}</div>
+      <a href="/reel/${r.code}/">a</a> <a href="/reel/${other.code}/">b</a></article>`,
+  };
+  const facebook = {
+    reel: (r) => `<div aria-posinset="1" id="reel"><h4><span>${r.author}</span></h4><a href="?__cft__[0]=x">2h</a>
+      <div dir="auto">${r.caption}</div>${deep(`<div class="box" data-video-id="${r.id}">${deep(video(r), 9)}${layer}</div>`, 11)}
+      <p>Comment: <a href="/reel/99999999999/?comment_id=5">1h</a></p></div>`,
+    still: (r) => `<div aria-posinset="2" id="still"><h4><span>${r.author}</span></h4>
+      <div class="box" data-video-id="${r.id}">${still}</div></div>`,
+    ad: (r) => `<div aria-posinset="3" id="ad"><h4><span>Shop</span></h4><div class="box">${video(r)}</div>
+      <a href="?__cft__[0]=y">Sponsored</a></div>`,
+  };
+  const [a, b, c] = reels;
+  const feed = document.getElementById('feed');
+  feed.innerHTML =
+    site === 'instagram'
+      ? instagram.reel(a) + instagram.post(b, c) + instagram.photo() + instagram.unclear(b, c)
+      : facebook.reel(a) + facebook.still(b) + facebook.ad(c);
+  document.querySelectorAll('video').forEach((v) => {
+    v.muted = true;
+    v.play().catch(() => {});
+  });
+  // The site opens a reel on any tap on the picture, listening from the top of the page.
+  for (const type of ['pointerdown', 'mousedown', 'click']) {
+    document.addEventListener(type, (e) => e.target.closest('.box') && app.opened.push(type), true);
+  }
+  app.recycle = () => {
+    const box = document.querySelector('#reel [data-video-id]');
+    if (box) box.dataset.videoId = c.id;
+    else document.querySelector('#reel time').parentElement.setAttribute('href', `/${c.author}/reel/${c.code}/`);
+    document.querySelector('#reel video').src = file(c);
+  };
+  app.finish = () => {
+    const v = document.querySelector('video');
+    v.loop = false;
+    v.muted = false;
+    v.addEventListener('ended', () => app.log.push('ended'));
+    v.currentTime = v.duration - 1;
+  };
+}
+
+const feedPage = (site) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Feed</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+  body { margin: 0; font-family: sans-serif; } header { position: sticky; top: 0; height: 44px; background: #eee; z-index: 5; }
+  #feed > * { display: block; padding: 0 0 24px; } .box { position: relative; height: 300px; background: #345; overflow: hidden; }
+  .box div:not(.layer), video { height: 100%; width: 100%; } .layer { position: absolute; inset: 0; z-index: 3; }
+</style></head><body><header>${site}</header><div id="feed"></div>
+<script>(${feedApp})(${JSON.stringify({ site, reels: REELS })});</script></body></html>`;
+
+/** Facebook's reel viewer, as far as the queue is concerned. */
+const FACEBOOK_REEL = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Reel</title></head>
+<body style="margin:0;background:#000"><video playsinline style="width:100%;height:90vh" src="https://scontent.cdninstagram.com/x.mp4"></video>
+<script>window.app = { log: [] }; document.querySelector('video').play().catch(() => {});</script></body></html>`;
+
 /** An ordinary site. ?muted, ?loop, ?seconds=N, ?none pick the kind of media on it. */
 const OTHER = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Some article</title></head>
 <body style="margin:0;height:900px"><video width="400" height="200"></video>
@@ -282,6 +360,7 @@ export const HOSTS = [
   'news.example.com',
   'media.example.com',
   'www.instagram.com',
+  'www.facebook.com',
   'scontent.cdninstagram.com',
 ];
 
@@ -290,12 +369,17 @@ export function serve(url) {
     return /^\/(|watch|shorts\/.*|results)$/.test(url.pathname) ? { body: YOUTUBE } : { status: 404 };
   }
   if (url.hostname === 'www.instagram.com') {
+    if (url.pathname === '/') return { body: feedPage('instagram') };
     return url.pathname.startsWith('/reels/') ? { body: INSTAGRAM } : { status: 404 };
+  }
+  if (url.hostname === 'www.facebook.com') {
+    if (url.pathname === '/') return { body: feedPage('facebook') };
+    return url.pathname.startsWith('/reel/') ? { body: FACEBOOK_REEL } : { status: 404 };
   }
   if (url.hostname === 'scontent.cdninstagram.com') {
     return {
       type: 'audio/wav',
-      base64: Buffer.from(makeWav(35)).toString('base64'),
+      base64: Buffer.from(makeWav(REELS.find((r) => url.pathname.includes(r.code))?.seconds || 35)).toString('base64'),
       headers: { 'access-control-allow-origin': '*' },
     };
   }
