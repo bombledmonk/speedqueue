@@ -503,7 +503,9 @@
   let audioCtx = null;
   const boostGraphs = new WeakMap(); // <video> -> { gain, limiter, trim }
   const watchedMedia = new WeakSet();
+  let sourceLoads = 0; // counts new sources, to notice a switch while a boost is starting up
   let boost = { el: null, key: '', gain: 1 };
+  let lastBoostRequest = 0;
 
   function isYouTubePage() {
     return /(^|\.)youtube(-nocookie)?\.com$/i.test(location.hostname);
@@ -654,6 +656,7 @@
     watchedMedia.add(el);
     // New source loading into this element: back to normal volume before any of it is heard.
     const onNewSource = () => {
+      sourceLoads += 1;
       const graph = boostGraphs.get(el);
       if (graph) setGraphGain(graph, 1, { instant: true });
     };
@@ -677,6 +680,7 @@
     const gain = Math.min(MAX_BOOST, Math.max(1, Number(rawGain) || 1));
     const el = findBoostTarget();
     if (gain <= 1) {
+      lastBoostRequest += 1;
       clearBoost();
       postBoostState();
       return;
@@ -686,14 +690,21 @@
       postBoostState(reason);
       return;
     }
+    watchMedia(el);
     const key = getMediaKey(el);
-    if (!key || !(await ensureBoostGraph(el))) {
+    const request = (lastBoostRequest += 1);
+    const loadsBefore = sourceLoads;
+    const graph = key ? await ensureBoostGraph(el) : null;
+    if (request !== lastBoostRequest) return; // the slider moved on
+    if (!graph) {
       postBoostState('unavailable');
       return;
     }
-    if (getMediaKey(el) !== key) return; // moved on while we were setting up
+    if (getMediaKey(el) !== key || sourceLoads !== loadsBefore) {
+      postBoostState(); // another video started while we were setting up
+      return;
+    }
     boost = { el, key, gain };
-    watchMedia(el);
     syncBoost(el);
     postBoostState();
   }

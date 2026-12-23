@@ -27,11 +27,10 @@ jobs:
           pulseaudio --start --exit-idle-time=-1
           pactl load-module module-null-sink sink_name=virtual
           pactl set-default-sink virtual
-      - name: Debug
-        run: node scripts/debug.js
       - run: npm test
       - run: npm run test:e2e
       - name: Firefox tests
+        if: ${{ !cancelled() }}
         timeout-minutes: 12
         run: npm run test:firefox
       - name: Look at live YouTube

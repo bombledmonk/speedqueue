@@ -394,19 +394,12 @@
     const cur = primaryMedia ? primaryMedia.playbackRate : desiredRate;
     const next = cur >= 1.95 ? 1.0 : 2.0;
     applySpeedToMedia(primaryMedia, next, { persist: true });
-    showThumbnailToast(next === 2.0 ? '2× Speed' : '1× Normal');
   }
 
   function stepFasterSpeed() {
     const cur = primaryMedia ? primaryMedia.playbackRate : desiredRate;
-    const next = FAST_SPEEDS.find((s) => s > cur + 0.05);
-    if (!next) {
-      applySpeedToMedia(primaryMedia, 4.0, { persist: true });
-      showThumbnailToast('Max 4× Speed');
-      return;
-    }
+    const next = FAST_SPEEDS.find((s) => s > cur + 0.05) || 4.0;
     applySpeedToMedia(primaryMedia, next, { persist: true });
-    showThumbnailToast(`${formatRateLabel(next)} Speed`);
   }
 
   // -------------------------------------------------------------------------
@@ -1101,6 +1094,12 @@
       thumbToastShadow = thumbToastHost.attachShadow({ mode: 'closed' });
       document.documentElement.appendChild(thumbToastHost);
     }
+
+    // Sit above the floating controls when they are open, not on top of them.
+    const panel = ui?.placement === 'floating' && !pillCollapsed ? ui.host.getBoundingClientRect() : null;
+    thumbToastHost.style.bottom = panel?.height
+      ? `${Math.round(window.innerHeight - panel.top + 10)}px`
+      : 'calc(72px + env(safe-area-inset-bottom, 0px))';
 
     thumbToastShadow.textContent = '';
     const style = document.createElement('style');

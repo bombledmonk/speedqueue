@@ -39,9 +39,16 @@ function makeWav(seconds, amplitude = 0.1, freq = 440) {
 // Everything that reaches the speakers through Web Audio is also sent to an analyser, so tests
 // can measure what the user would actually hear.
 function installAudioTap() {
+  // Only contexts that carry the video: there is also a silent one that keeps Android awake.
+  const carriesVideo = new WeakSet();
+  const createSource = AudioContext.prototype.createMediaElementSource;
+  AudioContext.prototype.createMediaElementSource = function marked(el) {
+    carriesVideo.add(this);
+    return createSource.call(this, el);
+  };
   const connect = AudioNode.prototype.connect;
   AudioNode.prototype.connect = function tapped(target, ...rest) {
-    if (target instanceof AudioDestinationNode && !(this instanceof AnalyserNode)) {
+    if (target instanceof AudioDestinationNode && carriesVideo.has(this.context)) {
       const analyser = this.context.createAnalyser();
       analyser.fftSize = 16384;
       connect.call(this, analyser);
