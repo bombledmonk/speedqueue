@@ -28,6 +28,7 @@ jobs:
           pactl load-module module-null-sink sink_name=virtual
           pactl set-default-sink virtual
       - name: Probe live YouTube layout
+        timeout-minutes: 4
         run: node scripts/probe.mjs
       - uses: actions/upload-artifact@v4
         if: always()

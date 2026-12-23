@@ -94,7 +94,15 @@ class Bidi {
   send(method, params = {}) {
     const id = ++this.id;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${method}: no answer after 30s ${JSON.stringify(params).slice(0, 200)}`));
+      }, 30000);
+      const done = (fn) => (v) => {
+        clearTimeout(timer);
+        fn(v);
+      };
+      this.pending.set(id, { resolve: done(resolve), reject: done(reject), method });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
