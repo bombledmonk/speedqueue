@@ -90,6 +90,12 @@ for (const { name, mobile, width, height, dark } of [
         }
       });
       await sleep(2500);
+      const plays = await tab.eval(() => Array.from(document.querySelectorAll('video')).some((v) => v.readyState >= 2));
+      if (!plays) {
+        console.log(`skip ${name}: ${site} would not play a video on this machine`);
+        await shot(site);
+        continue;
+      }
       const place = await tab.eval((s) => {
         const host = document.querySelector(s);
         const r = host?.getBoundingClientRect();
