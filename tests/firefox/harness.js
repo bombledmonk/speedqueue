@@ -280,7 +280,10 @@ export class Firefox {
       profile,
     ];
     if (headless) args.push('--headless');
-    const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(bin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' },
+    });
     const fx = new Firefox();
     fx.proc = proc;
     fx.profile = profile;

@@ -22,7 +22,7 @@ const show = (o) => console.log(Object.entries(o).map(([k, v]) => `${k}: ${Array
 for (const mobile of [true, false]) {
   const fx = await Firefox.launch({ extDir: null, mobile });
   try {
-    const [t] = await fx.tabs();
+    const t = await fx.newTab();
     await t.setViewport(mobile ? 412 : 1280, 860);
     const h = mobile ? 'm' : 'www';
     for (const [n, u] of [['watch', `https://${h}.youtube.com/watch?v=dQw4w9WgXcQ`], ['quiet', `https://${h}.youtube.com/watch?v=jNQXAC9IVRw`], ['search', `https://${h}.youtube.com/results?search_query=lofi`]]) {
