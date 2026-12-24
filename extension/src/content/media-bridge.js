@@ -790,7 +790,7 @@
     const style = document.createElement('style');
     style.textContent = `
       .card {
-        pointer-events: auto;
+        pointer-events: auto; box-sizing: border-box;
         width: 100%; max-width: 420px;
         background: rgba(16, 16, 28, 0.96);
         backdrop-filter: blur(14px);

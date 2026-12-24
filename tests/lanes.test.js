@@ -159,6 +159,14 @@ test('a queue saved by an older version is split, and what was played stays play
   }
 });
 
+test('the main queue gets its new name, whatever an older version called it', () => {
+  for (const name of ['Up Next', 'Queue']) {
+    const state = hydrateState({ version: 1, activePlaylistId: 'up_next', playlists: [{ id: 'up_next', name, items: [video('a')] }] });
+    assert.equal(state.playlists[0].name, 'Videos');
+    assert.deepEqual(titles(state.playlists[0]), ['a']);
+  }
+});
+
 test('an older version stopped inside a playlist of your own keeps that place', () => {
   const state = hydrateState({
     activePlaylistId: 'pl_mine',

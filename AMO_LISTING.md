@@ -6,7 +6,7 @@ Everything you need to submit **SpeedQueue** publicly at https://addons.mozilla.
 
 ## 1. Upload Package
 Run `npm run build` and upload:
-- `dist/speedqueue_play_next_queue_speed_control-1.3.0.zip`
+- `dist/speedqueue_play_next_queue_speed_control-1.3.1.zip`
 
 **Source code question ("Do you need to submit source code?"):** Select **No** — all files inside `extension/` are plain, unminified JavaScript, HTML, and CSS with no bundler or code generator.
 
@@ -49,6 +49,22 @@ Run `npm run build` and upload:
 >
 > **A note on how this was made:**
 > SpeedQueue is an open-source project **vibe-coded with AI assistance** to solve a real everyday media-queueing itch (with a Chrome/Chromium version planned down the road too). All code is plain, unminified JavaScript available on GitHub — feedback, bug reports, and pull requests are welcome!
+
+---
+
+### Release notes for 1.3.1 (since 1.0.2)
+
+> **Videos and Reels are now two queues**
+> - Instagram and Facebook reels have their own queue, so a reel never leads into a full-length video. YouTube Shorts stay with your videos. Each queue keeps its own place and speed. Reels you already saved move over by themselves.
+> - New: a small "+" on reels in the Instagram and Facebook feeds, and a Play reels button. These sites change often: if the "+" is missing, open the reel and use + Queue, and please report it on GitHub.
+>
+> **New controls**
+> - On YouTube, speed, volume boost and + Queue now sit in a slim row under the video instead of a floating pill. Shorts and reels get one button above Like.
+> - Volume boost for one quiet video, up to 400%. The next video and ads play at normal volume.
+>
+> **Better queue**
+> - The queue follows the tab you are watching in, and videos on the side leave it alone.
+> - Queue page and popup redesigned for phones.
 
 ---
 

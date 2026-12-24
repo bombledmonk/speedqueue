@@ -338,7 +338,7 @@ export function hydrateState(raw) {
 
   // The two built-in queues always exist, in front.
   const builtIn = base.playlists.map((pl) => playlists.find((p) => p.id === pl.id) || pl);
-  if (builtIn[0].name === 'Queue') builtIn[0].name = 'Videos'; // its name before 1.3
+  if (['Queue', 'Up Next'].includes(builtIn[0].name)) builtIn[0].name = 'Videos'; // its names before 1.3
   const own = playlists.filter((pl) => !builtIn.includes(pl)).slice(0, MAX_PLAYLISTS - builtIn.length);
   playlists.splice(0, playlists.length, ...builtIn, ...own);
   // Nothing but reels in the Reels queue, whatever a backup file says.

@@ -19,6 +19,7 @@ import {
   getRemainingCount,
   peekNextItem,
   selectItem,
+  switchLane,
   updateSettings,
 } from '../extension/src/shared/queue-store.js';
 
@@ -73,12 +74,21 @@ function makeThumbSvg(bg1, bg2, label) {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+// The extension only shows https thumbnails, so serve the artwork from a made-up https address.
+const artwork = [];
+const thumbUrl = (svg) => `https://thumbs.example/${artwork.push(svg) - 1}.svg`;
+const serveArtwork = (ctx) =>
+  ctx.route('https://thumbs.example/**', (route) => {
+    const svg = artwork[Number.parseInt(new URL(route.request().url()).pathname.slice(1), 10)];
+    return route.fulfill({ contentType: 'image/svg+xml', body: decodeURIComponent(svg.split(',').slice(1).join(',')) });
+  });
+
 const sampleState = createInitialState();
 updateSettings(sampleState, { playbackRate: 2.0 });
-const t1 = makeThumbSvg('#4c1d95', '#db2777', 'Deep Dive: Browser Audio');
-const t2 = makeThumbSvg('#0f766e', '#2563eb', 'Podcast Ep. 48 — Systems');
-const t3 = makeThumbSvg('#b45309', '#dc2626', 'Live Synth Jam Session');
-const t4 = makeThumbSvg('#1d4ed8', '#7c3aed', 'Indie Dev Vlog #19');
+const t1 = thumbUrl(makeThumbSvg('#4c1d95', '#db2777', 'Deep Dive: Browser Audio'));
+const t2 = thumbUrl(makeThumbSvg('#0f766e', '#2563eb', 'Podcast Ep. 48 — Systems'));
+const t3 = thumbUrl(makeThumbSvg('#b45309', '#dc2626', 'Live Synth Jam Session'));
+const t4 = thumbUrl(makeThumbSvg('#1d4ed8', '#7c3aed', 'Indie Dev Vlog #19'));
 
 addToQueue(sampleState, {
   url: 'https://m.youtube.com/watch?v=demoVid0001',
@@ -108,12 +118,12 @@ addToQueue(sampleState, {
   thumbnail: t4,
   duration: 615,
 });
+// Reels go to their own queue; the switch shows how many are saved.
+switchLane(sampleState, 'reels');
+addToQueue(sampleState, { url: 'https://www.instagram.com/reel/demoReel001/', title: 'Sourdough in 30 seconds' });
+addToQueue(sampleState, { url: 'https://www.facebook.com/reel/1000000000000001/', title: 'Trail run at sunrise' });
+switchLane(sampleState, 'videos');
 selectItem(sampleState, { index: 0 });
-// Use local SVG artwork so screenshots never rely on external network placeholders
-const thumbs = [t1, t2, t3, t4];
-sampleState.playlists[0].items.forEach((it, idx) => {
-  it.thumbnail = thumbs[idx];
-});
 sampleState.playback = { isPlaying: true, currentTime: 318, duration: 842, updatedAt: Date.now() };
 sampleState.playerTabId = 1;
 
@@ -124,6 +134,7 @@ try {
   // 1. Mobile Popup Screenshot
   {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 740 }, deviceScaleFactor: 2 });
+    await serveArtwork(ctx);
     const page = await ctx.newPage();
     await page.addInitScript((initState) => {
       window.browser = {
@@ -160,6 +171,7 @@ try {
   // 2. Mobile On-Page Overlay Screenshot (+ buttons, Up Next 5s banner, 2x/+ Speed Pill)
   {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+    await serveArtwork(ctx);
     const page = await ctx.newPage();
     const bridgeSrc = fs.readFileSync(path.join(EXT_DIR, 'src/content/media-bridge.js'), 'utf8');
 
@@ -182,6 +194,7 @@ try {
         <div class="playing-title">Building Reliable Background Audio on Mobile</div>
         <div class="playing-sub">2.0× Speed • Playing from SpeedQueue</div>
       </div></div>
+      <ytm-slim-video-metadata-section-renderer style="display:block;padding:12px 14px 0"><h3 style="margin:0">Building Reliable Background Audio on Mobile</h3><div class="sub">Web Engineering Lab</div></ytm-slim-video-metadata-section-renderer>
       <div class="feed">
         <ytm-video-with-context-renderer>
           <a class="media-item-thumbnail-container" href="https://m.youtube.com/watch?v=demoVid0004"><img src="${t4}" alt="Thumb 1"/></a>
@@ -217,7 +230,7 @@ try {
     await page.addInitScript((ctxData) => {
       window.browser = {
         runtime: {
-          sendMessage: async () => ctxData,
+          sendMessage: async (msg) => (msg.type === 'CAN_ADVANCE' ? { ok: true, allowed: true, nextItem: ctxData.nextItem } : ctxData),
           onMessage: { addListener: () => {} },
           getURL: (p) => p,
         },
@@ -229,7 +242,7 @@ try {
       Object.defineProperties(v, {
         currentSrc: { configurable: true, get: () => 'blob:https://m.youtube.com/demo' },
         duration: { configurable: true, get: () => 842 },
-        currentTime: { configurable: true, get: () => 838.2 },
+        currentTime: { configurable: true, get: () => 832.8 },
         paused: { configurable: true, get: () => false },
         ended: { configurable: true, get: () => false },
         readyState: { configurable: true, get: () => 4 },
@@ -238,10 +251,11 @@ try {
     });
     await page.addScriptTag({ content: bridgeSrc });
     await page.waitForSelector('.nq-thumb-btn');
-    await page.evaluate(() => {
-      document.getElementById('v').dispatchEvent(new Event('timeupdate'));
-    });
-    await page.waitForTimeout(200);
+    // The first event asks whether the queue may continue here, the second shows the countdown.
+    for (let i = 0; i < 2; i++) {
+      await page.evaluate(() => document.getElementById('v').dispatchEvent(new Event('timeupdate')));
+      await page.waitForTimeout(300);
+    }
     await page.screenshot({ path: path.join(OUT_DIR, 'overlay-mobile.png') });
     await ctx.close();
   }
@@ -249,6 +263,7 @@ try {
   // 3. Desktop Full-Screen Player Screenshot
   {
     const ctx = await browser.newContext({ viewport: { width: 1100, height: 660 }, deviceScaleFactor: 2 });
+    await serveArtwork(ctx);
     const page = await ctx.newPage();
     await page.addInitScript((initState) => {
       window.browser = {
@@ -257,6 +272,7 @@ try {
           onMessage: { addListener: () => {} },
           getURL: (p) => p,
         },
+        tabs: { getCurrent: async () => ({ id: 2 }) },
       };
     }, sampleState);
     await page.goto(`${baseUrl}/src/player/player.html`, { waitUntil: 'networkidle' });
