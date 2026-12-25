@@ -6,7 +6,7 @@ Everything you need to submit **SpeedQueue** publicly at https://addons.mozilla.
 
 ## 1. Upload Package
 Run `npm run build` and upload:
-- `dist/speedqueue_play_next_queue_speed_control-1.3.1.zip`
+- `dist/speedqueue_play_next_queue_speed_control-1.3.3.zip`
 
 **Source code question ("Do you need to submit source code?"):** Select **No** — all files inside `extension/` are plain, unminified JavaScript, HTML, and CSS with no bundler or code generator.
 
@@ -51,6 +51,11 @@ Run `npm run build` and upload:
 > SpeedQueue is an open-source project **vibe-coded with AI assistance** to solve a real everyday media-queueing itch (with a Chrome/Chromium version planned down the road too). All code is plain, unminified JavaScript available on GitHub — feedback, bug reports, and pull requests are welcome!
 
 ---
+
+### Release notes for 1.3.3
+
+> - The floating button no longer appears on Google and other search results, or on pages that only have silent previews, looping background clips or very short clips. It shows up when there is something to watch or listen to, for example once you turn the sound on.
+> - Preview clips in search results play at their own speed again.
 
 ### Release notes for 1.3.1 (since 1.0.2)
 
