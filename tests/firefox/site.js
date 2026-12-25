@@ -335,7 +335,7 @@ const FACEBOOK_REEL = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>R
 <body style="margin:0;background:#000"><video playsinline style="width:100%;height:90vh" src="https://scontent.cdninstagram.com/x.mp4"></video>
 <script>window.app = { log: [] }; document.querySelector('video').play().catch(() => {});</script></body></html>`;
 
-/** An ordinary site. ?muted, ?loop, ?seconds=N, ?none pick the kind of media on it. */
+/** An ordinary site. ?muted, ?loop, ?seconds=N, ?none, ?paused, ?hidden pick the kind of media on it. */
 const OTHER = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Some article</title></head>
 <body style="margin:0;height:900px"><video width="400" height="200"></video>
 <script>${makeWav};(${installAudioTap})();
@@ -349,7 +349,8 @@ else {
   video.src = URL.createObjectURL(new Blob([makeWav(Number(q.get('seconds')) || 40)], { type: 'audio/wav' }));
   video.addEventListener('playing', () => app.log.push('played'));
   video.addEventListener('ended', () => app.log.push('ended'));
-  video.play().catch(() => {});
+  if (q.has('hidden')) video.style.display = 'none';
+  if (!q.has('paused')) video.play().catch(() => {});
 }
 </script></body></html>`;
 
@@ -358,6 +359,7 @@ export const HOSTS = [
   'www.youtube.com',
   'i.ytimg.com',
   'news.example.com',
+  'www.google.com',
   'media.example.com',
   'www.instagram.com',
   'www.facebook.com',
@@ -383,6 +385,7 @@ export function serve(url) {
       headers: { 'access-control-allow-origin': '*' },
     };
   }
+  if (url.hostname === 'www.google.com') return url.pathname === '/search' ? { body: OTHER } : { status: 404 };
   if (url.hostname === 'news.example.com') return url.pathname === '/story' ? { body: OTHER } : { status: 404 };
   if (url.href === SOUND_URL) {
     return { type: 'audio/wav', base64: Buffer.from(makeWav(40)).toString('base64') };

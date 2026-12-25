@@ -128,11 +128,38 @@ describe('controls', () => {
     await sleep(1200);
     assert.equal(await has(FLOAT), false, 'nothing on pages without media');
 
+    await tab.goto('https://news.example.com/story?paused');
+    await waitFor(() => has(FLOAT), { label: 'floating button on a video not started yet' });
+
     await send({ type: 'UPDATE_SETTINGS', patch: { controlsPlacement: 'floating' } });
     await tab.goto(watch('A'));
     await waitFor(() => has(FLOAT), { label: 'floating button on YouTube' });
     assert.equal(await has(BAR), false);
     assert.equal(await has(HEADER), false);
+  });
+
+  test('search results and pages with clips nobody chose stay clean', async () => {
+    await send({ type: 'UPDATE_SETTINGS', patch: { playbackRate: 2 } });
+    const rate = () => tab.eval(() => document.querySelector('video').playbackRate);
+    for (const query of ['q=x', 'q=x&muted', 'q=x&hidden&paused']) {
+      await tab.goto(`https://www.google.com/search?${query}`);
+      await sleep(1500);
+      assert.equal(await has(FLOAT), false, `Google: ${query}`);
+      assert.equal(await rate(), 1, 'and previews play at their own speed');
+    }
+    for (const query of ['muted', 'muted&loop', 'seconds=8', 'hidden&paused']) {
+      await tab.goto(`https://news.example.com/story?${query}`);
+      await sleep(1500);
+      assert.equal(await has(FLOAT), false, query);
+    }
+    // Turning the sound on says "I am watching this", and muting it again does not take that back.
+    await tab.goto('https://news.example.com/story?muted');
+    await sleep(1000);
+    await tab.eval(() => { document.querySelector('video').muted = false; });
+    await waitFor(() => has(FLOAT), { label: 'floating button after unmuting' });
+    await tab.eval(() => { document.querySelector('video').muted = true; });
+    await sleep(700);
+    assert.equal(await has(FLOAT), true);
   });
 });
 

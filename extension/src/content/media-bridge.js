@@ -458,7 +458,33 @@
     return Number.isFinite(mediaEl.duration) && mediaEl.duration >= 30;
   }
 
+  /** A page of search results. Whatever plays there is a preview or a word being pronounced. */
+  function isSearchPage() {
+    const host = location.hostname.replace(/^(www|m)\./, '');
+    if (/^google\.(com?\.)?[a-z]{2,3}$/.test(host)) return true; // not photos.google.com and the like
+    if (host === 'bing.com') return /^\/(search|images|videos\/search|$)/.test(location.pathname);
+    return /^(duckduckgo\.com|search\.brave\.com|([a-z]{2}\.)?search\.yahoo\.com|ecosia\.org|startpage\.com|yandex\.(com|ru))$/.test(host);
+  }
+
+  /** Is this worth a floating button over someone else's page? Most sites carry clips nobody chose. */
+  const watchedMedia = new WeakMap();
+  function isWorthControls(mediaEl) {
+    if (!mediaEl?.isConnected) return false;
+    const src = mediaEl.currentSrc || mediaEl.src;
+    if (watchedMedia.has(mediaEl) && watchedMedia.get(mediaEl) === src) return true; // even if muted since
+    if (mediaEl.muted || mediaEl.volume === 0 || mediaEl.duration < 30) return false;
+    if (!mediaEl.paused && mediaEl.readyState >= 1) {
+      watchedMedia.set(mediaEl, src);
+      return true;
+    }
+    // Not started yet: only a player you can see (hidden ones are for sound effects and the like)
+    const rect = mediaEl.getBoundingClientRect();
+    if (mediaEl.tagName === 'AUDIO') return mediaEl.controls && rect.width > 0;
+    return rect.width >= 200 && rect.height >= 110;
+  }
+
   function findPrimaryMediaElement() {
+    if (isSearchPage()) return null;
     if (isSwipeFeed()) return findShortOnScreen();
     if (isYouTubeHost(location.hostname)) {
       // Off a video page, whatever is playing is a feed preview. Leave it alone entirely.
@@ -474,7 +500,9 @@
     });
     if (candidates.length === 0) return null;
 
+    const isBackdrop = (el) => el.loop && el.muted;
     candidates.sort((a, b) => {
+      if (isBackdrop(a) !== isBackdrop(b)) return isBackdrop(a) ? 1 : -1;
       if (!a.paused && b.paused) return -1;
       if (a.paused && !b.paused) return 1;
       const aDur = Number.isFinite(a.duration) ? a.duration : 0;
@@ -1096,7 +1124,10 @@
       renderControls();
     };
 
-    const onVolumeChange = () => announcePlaying(); // unmuting makes it deliberate
+    const onVolumeChange = () => {
+      announcePlaying(); // unmuting makes it deliberate
+      renderControls();
+    };
 
     const onPause = () => {
       reportProgressNow();
@@ -1107,6 +1138,7 @@
       applyMediaPreferences(mediaEl);
       if (Date.now() < autoplayDeadline) attemptAutoplay(mediaEl);
       reportProgressNow();
+      renderControls(); // now we know how long it is
     };
 
     const onCanPlay = () => {
@@ -1800,8 +1832,9 @@
       }
       return findHeaderSlot() ? null : 'floating';
     }
-    if (isPlayerTab || primaryMedia || isQueueablePage()) return 'floating';
-    return isYouTubeHost(location.hostname) ? 'floating' : null;
+    if (isPlayerTab || isYouTubeHost(location.hostname)) return 'floating';
+    if (isReelSite()) return primaryMedia || isQueueablePage() ? 'floating' : null;
+    return isQueueableVideoLink(location.href) || isWorthControls(primaryMedia) ? 'floating' : null;
   }
 
   /** Is this page itself something that can go in the queue (not just a home or search page)? */
